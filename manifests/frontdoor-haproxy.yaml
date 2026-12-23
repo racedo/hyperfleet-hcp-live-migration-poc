@@ -1,0 +1,97 @@
+# L4 TCP-passthrough front door behind a stable LoadBalancer / MetalLB VIP.
+# Eliminates DNS and TLS certificate churn during Management Cluster cutover.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hcp-frontdoor-haproxy
+  namespace: hcp-live-mig-infra
+data:
+  haproxy.cfg: |
+    global
+      log stdout format raw local0
+      maxconn 4096
+    defaults
+      mode tcp
+      timeout connect 5s
+      timeout client 60m
+      timeout server 60m
+      option tcplog
+
+    frontend kas_in
+      bind *:31543
+      default_backend kas_out
+    backend kas_out
+      server active-mc 10.0.0.13:31543 check inter 2s fall 2 rise 1
+
+    frontend oauth_in
+      bind *:31544
+      default_backend oauth_out
+    backend oauth_out
+      server active-mc 10.0.0.13:31544 check inter 2s fall 2 rise 1
+
+    frontend konn_in
+      bind *:31545
+      default_backend konn_out
+    backend konn_out
+      server active-mc 10.0.0.13:31545 check inter 2s fall 2 rise 1
+
+    frontend ign_in
+      bind *:31546
+      default_backend ign_out
+    backend ign_out
+      server active-mc 10.0.0.13:31546 check inter 2s fall 2 rise 1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hcp-frontdoor
+  namespace: hcp-live-mig-infra
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hcp-frontdoor
+  template:
+    metadata:
+      labels:
+        app: hcp-frontdoor
+    spec:
+      containers:
+        - name: haproxy
+          image: haproxy:2.9-alpine
+          ports:
+            - containerPort: 31543
+            - containerPort: 31544
+            - containerPort: 31545
+            - containerPort: 31546
+          volumeMounts:
+            - name: cfg
+              mountPath: /usr/local/etc/haproxy/haproxy.cfg
+              subPath: haproxy.cfg
+      volumes:
+        - name: cfg
+          configMap:
+            name: hcp-frontdoor-haproxy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hcp-frontdoor-vip
+  namespace: hcp-live-mig-infra
+spec:
+  type: LoadBalancer
+  selector:
+    app: hcp-frontdoor
+  ports:
+    - name: apiserver
+      port: 31543
+      targetPort: 31543
+    - name: oauth
+      port: 31544
+      targetPort: 31544
+    - name: konnectivity
+      port: 31545
+      targetPort: 31545
+    - name: ignition
+      port: 31546
+      targetPort: 31546

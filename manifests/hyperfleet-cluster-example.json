@@ -1,0 +1,10 @@
+{
+  "kind": "Cluster",
+  "name": "hcp-live-mig",
+  "spec": {
+    "hostedOnMC": "mc3",
+    "frontdoorVIP": "10.0.0.10",
+    "etcdTopology": "unmanaged-3mc",
+    "platform": "KubeVirt-External"
+  }
+}

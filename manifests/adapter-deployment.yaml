@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hyperfleet-migration-adapter
+  namespace: hyperfleet-system
+  labels:
+    app: hyperfleet-migration-adapter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hyperfleet-migration-adapter
+  template:
+    metadata:
+      labels:
+        app: hyperfleet-migration-adapter
+    spec:
+      initContainers:
+        - name: copy-oc
+          image: registry.redhat.io/openshift4/ose-cli:latest
+          command: ["sh", "-c", "cp /usr/bin/oc /shared-bin/oc"]
+          volumeMounts:
+            - name: shared-bin
+              mountPath: /shared-bin
+      containers:
+        - name: adapter
+          image: registry.access.redhat.com/ubi9/python-311:latest
+          command:
+            - sh
+            - -c
+            - "pip install --no-cache-dir pika && exec python3 -u /app/adapter.py"
+          env:
+            - name: PATH
+              value: "/shared-bin:/opt/app-root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            - name: HYPERFLEET_API_URL
+              value: "http://hyperfleet-api.hyperfleet-system.svc:8000"
+            - name: BROKER_RABBITMQ_URL
+              valueFrom:
+                secretKeyRef:
+                  name: hyperfleet-broker-credentials
+                  key: url
+            - name: CLUSTER_NAME
+              value: "hcp-live-mig"
+            - name: INFRA_CLUSTER_NAME
+              value: "hub"
+            - name: INFRA_NAMESPACE
+              value: "hcp-live-mig-infra"
+            - name: MC_ENDPOINTS_JSON
+              value: '{"mc1":"10.0.0.11","mc2":"10.0.0.12","mc3":"10.0.0.13","mc4":"10.0.0.14"}'
+            - name: TARGET_MCS
+              value: "mc3,mc4"
+            - name: DEFAULT_FRONTDOOR_VIP
+              value: "10.0.0.10"
+          volumeMounts:
+            - name: shared-bin
+              mountPath: /shared-bin
+            - name: adapter-code
+              mountPath: /app
+            - name: kubeconfigs
+              mountPath: /etc/hyperfleet-kc
+              readOnly: true
+      volumes:
+        - name: shared-bin
+          emptyDir: {}
+        - name: adapter-code
+          configMap:
+            name: hyperfleet-migration-adapter-code
+        - name: kubeconfigs
+          secret:
+            secretName: hyperfleet-mc-kubeconfigs

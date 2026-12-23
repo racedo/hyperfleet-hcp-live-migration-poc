@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.kubeconfig
+*.key
+*.crt
+*.csr
+*.srl
+.DS_Store
+.env
