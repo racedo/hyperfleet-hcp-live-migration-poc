@@ -122,15 +122,19 @@ print("---\nQuorum: {} ({}/{} voting members UP, leader: {})".format("HEALTHY" i
    etcd_status
    ```
    > **Resetting after a previous run (if `mc2` or `mc4` are `Stopped`):**
+   >
+   > **Step A — Start stopped MC VMs and wait until both finish booting (~3–5 min):**
    > ```bash
-   > # Step A: Start stopped MC VMs and wait for boot (~3-5 min)
    > use-management
    > virtctl -n "$FLEET_NS" start mc4
    > virtctl -n "$FLEET_NS" start mc2
+   > # Wait until mc4 is UP in etcd_status AND mc2 API responds:
    > etcd_status
    > use-mc2 && oc get nodes
+   > ```
    >
-   > # Step B: Retire mc4's stale HCP copy, retire spare mc1 (m0), re-add mc2 (m1)
+   > **Step B — Retire `mc4`'s stale HCP copy, retire spare `mc1` (`m0`), and re-add `mc2` (`m1`):**
+   > ```bash
    > use-mc4
    > oc -n clusters patch hc hcp-live-mig --type=merge -p '{"spec":{"pausedUntil":"true"}}'
    > oc -n clusters-hcp-live-mig scale deploy --all --replicas=0
@@ -142,8 +146,10 @@ print("---\nQuorum: {} ({}/{} voting members UP, leader: {})".format("HEALTHY" i
    > use-mc2
    > oc -n etcd-live-mig delete pod -l member=m1 --wait=true
    > oc -n etcd-live-mig wait --for=condition=Ready pod -l member=m1 --timeout=90s
+   > ```
    >
-   > # Step C: Move etcd leader back to mc2 (m1) and verify 3/3 quorum
+   > **Step C — Move etcd leader back to `mc2` (`m1`) and verify 3/3 quorum:**
+   > ```bash
    > M1_ID=$(etcd_cmd --endpoints="https://${MC3_IP}:32579" member list -w simple | awk -F', ' '/, m1,/{print $1}')
    > LEADER_EP=$(etcd_cmd --endpoints="https://${MC2_IP}:32579,https://${MC3_IP}:32579,https://${MC4_IP}:32579" endpoint status -w json | python3 -c 'import json,sys; print(next(e["Endpoint"] for e in json.load(sys.stdin) if e["Status"]["header"]["member_id"]==e["Status"]["leader"]))')
    > [ "$LEADER_EP" != "https://${MC2_IP}:32579" ] && etcd_cmd --endpoints="$LEADER_EP" move-leader "$M1_ID"
