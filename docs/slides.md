@@ -20,7 +20,7 @@ paginate: true
 - **The customer blocker:** Why enterprise buyers still view the management cluster as a single point of failure.
 - **HyperFleet in plain terms:** A reusable lifecycle building block — *air traffic control above the runways*.
 - **Multi-Cluster HCP architecture:** Combining HyperShift `Unmanaged` etcd with fleet-wide lifecycle orchestration.
-- **Evidence and phased plan:** What the PoC proved live, what remains open, and the phased path forward.
+- **Evidence and open gaps:** What the PoC proved live and the engineering gaps to close for production.
 
 ---
 
@@ -148,17 +148,10 @@ All three use cases run live on one unified Hosted Cluster (`hcp-live-mig`) with
 
 ---
 
-## Findings, Limitations & Phased Path
+## Findings & Limitations
 
-### Engineering gaps to close for GA (see [`DESIGN.md`](../DESIGN.md))
+### Engineering gaps to close for production (see [`DESIGN.md`](../DESIGN.md))
 - **Externalized PKI (`spec.pki` + KMS/Vault):** Replace out-of-band Secret mirroring with `ExternalSecret` references.
 - **Native HyperFleet delivery (ADR-0005 / ADR-0030):** Replace PoC Python daemon with YAML `hyperfleet-adapter` + `hyperfleet-applier` (or Job-based adapter) with zero MC kubeconfigs on the hub.
 - **CAPI state handoff:** Productize top-down 7-kind CAPI restoration, UID re-linking, `--subresource=status`, and `Cluster.spec.paused` handling.
 - **Multi-endpoint `Unmanaged` etcd & StatefulSet members:** Avoid bare etcd pods and support multi-endpoint failover natively in HyperShift.
-
-### Phased Roadmap
-1. **Now — Field reframing:** Clarify API vs. worker loss; position two-tier DR (backup + active path).
-2. **Q1 2027 — Real HyperShift PoC:** Multi-endpoint `Unmanaged` etcd + automated CP re-home across 3 MCs.
-3. **H1 2027 — Multi-cluster etcd:** `RPO = 0` state resilience, truthful etcd health, and live PKI rotation.
-4. **H2 2027 — Auto CP re-home:** Externalize PKI/CAPI state, automate source-MC retirement, and automate endpoint failover.
-5. **CY28+ — Planned mobility:** Drain MCs for upgrades, rebalance density, and add 2-site + arbiter.
