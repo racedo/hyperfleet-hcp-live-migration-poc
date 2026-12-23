@@ -9,7 +9,7 @@ paginate: true
 ### Eliminating the Management Cluster as a Single Point of Failure with HyperFleet
 
 **Ramon Acedo Rodriguez** · Product Management — Hosted Control Planes
-*Anonymized public slide deck (`OCPSTRAT-3614` / `OCPSTRAT-3993` PoC)*
+*`OCPSTRAT-3614` / `OCPSTRAT-3993` PoC*
 
 ---
 

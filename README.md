@@ -19,7 +19,7 @@ Proof of concept demonstrating **Day-2 multi-Management-Cluster portability and 
 
 ![Multi-Cluster HCP + HyperFleet Architecture](docs/images/architecture-diagram.svg)
 
-> Full anonymized presentation deck: **[`docs/slides.md`](docs/slides.md)** · Step-by-step live demo runbook: **[`docs/demo-script.md`](docs/demo-script.md)**.
+> Presentation deck: **[`docs/slides.md`](docs/slides.md)** · Step-by-step live demo runbook: **[`docs/demo-script.md`](docs/demo-script.md)**.
 
 ```mermaid
 flowchart TD
@@ -64,10 +64,10 @@ Tested on a 4-Management-Cluster OpenShift SNO fleet (`sno1`–`sno4`, OCP `4.22
 ├── DESIGN.md                                 # Deep-dive findings, OADP comparison, and HyperFleet GA path
 ├── LICENSE                                   # Apache-2.0
 ├── docs/
-│   ├── slides.md                             # Anonymized presentation deck (Marp / GitHub Markdown)
+│   ├── slides.md                             # Presentation deck (Marp / GitHub Markdown)
 │   ├── demo-script.md                        # Step-by-step live demo runbook (Use Cases 1–3)
 │   └── images/
-│       └── architecture-diagram.svg          # Anonymized Slide 12 architecture diagram
+│       └── architecture-diagram.svg          # Multi-Cluster HCP + HyperFleet architecture diagram
 ├── adapter/
 │   ├── adapter.py                            # Parameterized HyperFleet live-migration & failover adapter
 │   ├── Dockerfile                            # Container image (UBI9 Python 3.11 + oc CLI)
