@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 760" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0066CC"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#C9190B"/>
+    </marker>
+  </defs>
+
+  <!-- White background -->
+  <rect width="1440" height="760" fill="#FFFFFF"/>
+
+  <!-- Title -->
+  <text x="720" y="48" text-anchor="middle" font-size="30" font-weight="600" fill="#151515">Multi-Cluster HCP + HyperFleet Architecture (KubeVirt External Data Plane)</text>
+
+  <!-- TOP BAND: Hub Cluster -->
+  <rect x="30" y="72" width="1380" height="278" rx="4" fill="#F0F0F0"/>
+  <text x="54" y="106" font-size="19" font-weight="700" fill="#151515">OpenShift Virtualization &amp; Fleet Hub (outside Management Clusters)</text>
+  <text x="1386" y="106" text-anchor="end" font-size="15" fill="#4F5255">HyperFleet SQL hub + HCP API/Konnectivity VIP + External KubeVirt workers</text>
+
+  <!-- Box 1: HyperFleet -->
+  <rect x="50" y="122" width="468" height="208" rx="3" fill="#FFFFFF" stroke="#0066CC" stroke-width="2.5"/>
+  <text x="70" y="150" font-size="16" font-weight="700" fill="#151515">HyperFleet (hyperfleet-system)</text>
+  <text x="70" y="172" font-size="15" font-weight="700" fill="#151515">Intent &amp; failover bus outside MCs</text>
+  <rect x="66" y="190" width="212" height="120" rx="2" fill="#D8E8F8"/>
+  <text x="172" y="244" text-anchor="middle" font-size="14" fill="#151515">hyperfleet-api + Sentinel</text>
+  <text x="172" y="266" text-anchor="middle" font-size="14" fill="#151515">RabbitMQ + adapter</text>
+  <rect x="290" y="190" width="212" height="120" rx="2" fill="#D8E8F8"/>
+  <text x="396" y="244" text-anchor="middle" font-size="14" fill="#151515">PostgreSQL (SQL)</text>
+  <text x="396" y="266" text-anchor="middle" font-size="14" fill="#151515">External PKI / CAPI state</text>
+
+  <!-- Box 2: MetalLB VIP + HAProxy -->
+  <rect x="546" y="122" width="304" height="208" rx="3" fill="#FFFFFF" stroke="#0066CC" stroke-width="2.5"/>
+  <text x="566" y="150" font-size="16" font-weight="700" fill="#004080">MetalLB VIP + HAProxy</text>
+  <text x="566" y="172" font-size="15" font-weight="700" fill="#004080">Hosted on Hub (outside MCs)</text>
+  <rect x="562" y="190" width="272" height="120" rx="2" fill="#FDF0CE"/>
+  <text x="698" y="226" text-anchor="middle" font-size="14" font-weight="700" fill="#151515">Stable L4 Front-Door VIP</text>
+  <text x="698" y="248" text-anchor="middle" font-size="13.5" font-weight="700" fill="#151515">HCP API · OAuth · Konnectivity · Ignition</text>
+  <text x="698" y="270" text-anchor="middle" font-size="13.5" font-weight="600" fill="#151515">~5s traffic cutover to active MC</text>
+
+  <!-- Arrow Workers -> VIP -->
+  <line x1="882" y1="226" x2="854" y2="226" stroke="#0066CC" stroke-width="2.5" marker-end="url(#arrow-blue)"/>
+
+  <!-- Box 3: External KubeVirt Workers -->
+  <rect x="882" y="122" width="504" height="208" rx="3" fill="#FFFFFF" stroke="#0066CC" stroke-width="2.5"/>
+  <text x="902" y="150" font-size="16" font-weight="700" fill="#151515">hcp-live-mig workers (hcp-live-mig-infra)</text>
+  <text x="902" y="172" font-size="15" font-weight="700" fill="#151515">External KubeVirt data plane (OpenShift Virtualization)</text>
+  <rect x="898" y="186" width="472" height="54" rx="2" fill="#A7D38C"/>
+  <text x="1134" y="218" text-anchor="middle" font-size="14.5" font-weight="700" fill="#151515">Live app: demo-app / hcp-demo-web · 0 restarts</text>
+  <rect x="898" y="252" width="230" height="58" rx="2" fill="#DCECD2"/>
+  <text x="1013" y="286" text-anchor="middle" font-size="14" fill="#151515">Worker VM 1</text>
+  <rect x="1140" y="252" width="230" height="58" rx="2" fill="#DCECD2"/>
+  <text x="1255" y="286" text-anchor="middle" font-size="14" fill="#151515">Worker VM 2</text>
+
+  <!-- BOTTOM BAND: 4-MC OpenShift Fleet -->
+  <rect x="30" y="394" width="1380" height="330" rx="4" fill="#F0F0F0"/>
+  <text x="54" y="428" font-size="19" font-weight="700" fill="#151515">4-Management Cluster OpenShift Fleet (SNO)</text>
+  <text x="1386" y="428" text-anchor="end" font-size="15" fill="#4F5255">Portable HCP (mc3 → mc4) + fleet-spread Unmanaged etcd (3 active + 1 spare)</text>
+
+  <!-- Bidirectional Arrow VIP <-> MC3 -->
+  <line x1="786" y1="334" x2="786" y2="444" stroke="#0066CC" stroke-width="2.5" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+
+  <!-- MC 1 (Spare) -->
+  <rect x="50" y="446" width="308" height="232" rx="3" fill="#FFFFFF" stroke="#0066CC" stroke-width="2.5" stroke-dasharray="10,6"/>
+  <text x="204" y="478" text-anchor="middle" font-size="16" font-weight="700" fill="#151515">Management Cluster 1 (mc1 · Spare)</text>
+  <rect x="68" y="514" width="272" height="86" rx="2" fill="#DCECD2"/>
+  <text x="204" y="551" text-anchor="middle" font-size="14.5" fill="#151515">Replacement Member (m0)</text>
+  <text x="204" y="573" text-anchor="middle" font-size="14.5" fill="#151515">Syncs live via Raft</text>
+  <text x="204" y="652" text-anchor="middle" font-size="14.5" font-weight="700" fill="#2E5A1C">etcd repair target (~63s full repair)</text>
+
+  <!-- Arrow MC2 -> MC1 (repair) -->
+  <line x1="392" y1="586" x2="362" y2="586" stroke="#0066CC" stroke-width="2.5" stroke-dasharray="6,4" marker-end="url(#arrow-blue)"/>
+
+  <!-- MC 2 (etcd leader kill test) -->
+  <rect x="394" y="446" width="308" height="232" rx="3" fill="#FFFFFF" stroke="#C9190B" stroke-width="2.5" stroke-dasharray="10,6"/>
+  <text x="548" y="478" text-anchor="middle" font-size="16" font-weight="700" fill="#151515">Management Cluster 2 (mc2)</text>
+  <rect x="412" y="514" width="272" height="86" rx="2" fill="#F9D8D6"/>
+  <text x="548" y="562" text-anchor="middle" font-size="14.5" fill="#151515">etcd Member 1 (m1 · Leader)</text>
+  <text x="548" y="652" text-anchor="middle" font-size="14.5" font-weight="700" fill="#A30000">Use Case 1: powered off live</text>
+
+  <!-- Bidirectional Red Arrow MC2 <-> MC3 -->
+  <line x1="706" y1="586" x2="734" y2="586" stroke="#C9190B" stroke-width="2.5" marker-start="url(#arrow-red)" marker-end="url(#arrow-red)"/>
+
+  <!-- MC 3 (Active HCP) -->
+  <rect x="738" y="446" width="308" height="232" rx="3" fill="#FFFFFF" stroke="#0066CC" stroke-width="3"/>
+  <text x="892" y="478" text-anchor="middle" font-size="16" font-weight="700" fill="#004080">Management Cluster 3 (mc3)</text>
+  <rect x="756" y="494" width="272" height="62" rx="2" fill="#C6DCF4"/>
+  <text x="892" y="520" text-anchor="middle" font-size="14" font-weight="700" fill="#151515">hcp-live-mig Hosted Control Plane</text>
+  <text x="892" y="541" text-anchor="middle" font-size="13.5" font-weight="700" fill="#151515">HyperShift HostedCluster</text>
+  <rect x="756" y="564" width="272" height="58" rx="2" fill="#E3EFFB"/>
+  <text x="892" y="598" text-anchor="middle" font-size="14" fill="#151515">etcd Member 2 (m2 · New Leader)</text>
+  <text x="892" y="652" text-anchor="middle" font-size="14.5" font-weight="700" fill="#004080">Active HCP · quorum survivor</text>
+
+  <!-- Bidirectional Blue Arrow MC3 <-> MC4 -->
+  <line x1="1050" y1="586" x2="1078" y2="586" stroke="#0066CC" stroke-width="2.5" marker-start="url(#arrow-blue)" marker-end="url(#arrow-blue)"/>
+
+  <!-- MC 4 (Migration Target) -->
+  <rect x="1082" y="446" width="304" height="232" rx="3" fill="#FFFFFF" stroke="#0066CC" stroke-width="2.5"/>
+  <text x="1234" y="478" text-anchor="middle" font-size="16" font-weight="700" fill="#151515">Management Cluster 4 (mc4)</text>
+  <rect x="1100" y="514" width="268" height="86" rx="2" fill="#D8E8F8"/>
+  <text x="1234" y="551" text-anchor="middle" font-size="14.5" fill="#151515">etcd Member 3 (m3)</text>
+  <text x="1234" y="573" text-anchor="middle" font-size="14.5" fill="#151515">HCP migration target</text>
+  <text x="1234" y="652" text-anchor="middle" font-size="14.5" font-weight="700" fill="#004080">Quorum survivor · mc3 → mc4</text>
+
+  <!-- Bottom caption -->
+  <text x="720" y="706" text-anchor="middle" font-size="14.5" fill="#3C3F42">3 use cases on hcp-live-mig: (1) kill etcd MC mc2 + repair on mc1  ·  (2) planned migration mc3 → mc4 (~5s traffic cutover)  ·  (3) kill active HCP MC mc4 → ~54s failover to mc3</text>
+  <text x="34" y="746" font-size="12.5" fill="#6A6E73">Note: etcd runs on the SNO MCs here for convenience — via Unmanaged etcd, it can run anywhere (dedicated hosts, VMs, or external managed service).</text>
+</svg>

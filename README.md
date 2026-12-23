@@ -17,6 +17,10 @@ Proof of concept demonstrating **Day-2 multi-Management-Cluster portability and 
 
 ## Architecture
 
+![Multi-Cluster HCP + HyperFleet Architecture](docs/images/architecture-diagram.svg)
+
+> Full anonymized presentation deck: **[`docs/slides.md`](docs/slides.md)** (Marp-compatible GitHub Markdown).
+
 ```mermaid
 flowchart TD
     User["Admin / OME / MCE"] -->|"PATCH /api/hyperfleet/v1/clusters/{id}\nspec.hostedOnMC = mc4"| API["HyperFleet API + PostgreSQL\n(outside all Management Clusters)"]
@@ -45,10 +49,10 @@ Tested on a 4-Management-Cluster OpenShift SNO fleet (`sno1`–`sno4`, OCP `4.22
 
 | Scenario | Trigger | Measured Result | Data Plane (`demo-app`) | RPO |
 | :--- | :--- | :--- | :--- | :--- |
-| **Act 1: Kill etcd-leader MC + Live Repair** | Hard power-off Raft leader MC, write live ConfigMap & scale `1 -> 2` on 2/3 quorum, repair onto spare MC | First write after leader kill: **`~12s`** (absorbs Raft re-election); steady-state write: **`0.5s–2.5s`**; full spare-MC repair (`member remove` + `member add` + PVC + Raft sync): **`63s`** | **`0` restarts**, scaled `1 -> 2` live while MC was dead | **`0`** |
-| **Act 2: Planned Live HCP Migration** | Single `PATCH` to `hyperfleet-api` (`spec.hostedOnMC: mc3 -> mc4`) | Front-door VIP cutover: **`4.7s`** (`~5s`); source MC retired (`40` CP deployments scaled to `0/0`); `hyperfleet-api` recorded `LiveMigrated`, `Available=True` | **`0` restarts**, exact same kubeconfig before & after | **`0`** |
-| **Act 3: Worst-Case Disaster Failover** | Hard power-off active HCP MC (hosting **both** active HCP and etcd `m3`), then single `PATCH` (`mc4 DEAD -> mc3`) | VM terminated in `28s`; full unplanned recovery from external state: **`54.4s`** total (including **`4.2s`** VIP cutover), zero calls to dead MC; `hyperfleet-api` recorded `FailoverComplete` | **`0` restarts across all 3 acts**; all proof ConfigMaps intact | **`0`** |
-| **Act 4: Full 7-Kind CAPI Restoration & Adoption** | Migrate with v2 adapter (`restore_capi_state` + `unpause_target_capi`) | `NodePool` unpaused (`2/2` Current Nodes); `MachineDeployment`, `MachineSet`, `2x Machine`, `2x KubevirtMachine` all **`Running`/`Ready`** | **Exactly `2` worker VMs** (`0` duplicates, `0` replacements) | **`0`** |
+| **Use Case 1: Kill etcd-leader MC + Live Repair** | Hard power-off Raft leader MC, write live ConfigMap & scale `1 -> 2` on 2/3 quorum, repair onto spare MC | First write after leader kill: **`~12s`** (absorbs Raft re-election); steady-state write: **`0.5s–2.5s`**; full spare-MC repair (`member remove` + `member add` + PVC + Raft sync): **`63s`** | **`0` restarts**, scaled `1 -> 2` live while MC was dead | **`0`** |
+| **Use Case 2: Planned Live HCP Migration** | Single `PATCH` to `hyperfleet-api` (`spec.hostedOnMC: mc3 -> mc4`) | Front-door VIP cutover: **`4.7s`** (`~5s`); source MC retired (`40` CP deployments scaled to `0/0`); `hyperfleet-api` recorded `LiveMigrated`, `Available=True` | **`0` restarts**, exact same kubeconfig before & after | **`0`** |
+| **Use Case 3: Worst-Case Disaster Failover** | Hard power-off active HCP MC (hosting **both** active HCP and etcd `m3`), then single `PATCH` (`mc4 DEAD -> mc3`) | VM terminated in `28s`; full unplanned recovery from external state: **`54.4s`** total (including **`4.2s`** VIP cutover), zero calls to dead MC; `hyperfleet-api` recorded `FailoverComplete` | **`0` restarts across all use cases**; all proof ConfigMaps intact | **`0`** |
+| **Use Case 4: Full 7-Kind CAPI Restoration & Adoption** | Migrate with v2 adapter (`restore_capi_state` + `unpause_target_capi`) | `NodePool` unpaused (`2/2` Current Nodes); `MachineDeployment`, `MachineSet`, `2x Machine`, `2x KubevirtMachine` all **`Running`/`Ready`** | **Exactly `2` worker VMs** (`0` duplicates, `0` replacements) | **`0`** |
 
 ---
 
@@ -59,6 +63,10 @@ Tested on a 4-Management-Cluster OpenShift SNO fleet (`sno1`–`sno4`, OCP `4.22
 ├── README.md                                 # Overview, architecture, and measured results
 ├── DESIGN.md                                 # Deep-dive findings, OADP comparison, and HyperFleet GA path
 ├── LICENSE                                   # Apache-2.0
+├── docs/
+│   ├── slides.md                             # Anonymized presentation deck (Marp / GitHub Markdown)
+│   └── images/
+│       └── architecture-diagram.svg          # Anonymized Slide 12 architecture diagram
 ├── adapter/
 │   ├── adapter.py                            # Parameterized HyperFleet live-migration & failover adapter
 │   ├── Dockerfile                            # Container image (UBI9 Python 3.11 + oc CLI)

@@ -88,6 +88,6 @@ These real-world failure modes surfaced during testing and directly inform produ
 2. **Leader-election sensitivity on resource-constrained / nested SNO MCs:**
    Running 185 pods on a single nested SNO VM with a fragmented (59% unused) and degraded (2/3) etcd caused 6.7s Raft write stalls, tripping `kube-controller-manager`'s 6s lease-renewal timeout (`CrashLoopBackOff`) and blocking `ovnkube-controller` client CSR issuance. Restoring 3/3 etcd, compacting/defragmenting (`57 MB -> 23 MB`), and balancing VMs across physical hosts dropped guest API write latency from `6.7s` stalls to **`0.53s`**.
 3. **Unclean MC power-off leaves bare etcd pods with stale sandboxes:**
-   After hard-powering off `sno4` during Act 3, restarting the VM left its bare `pod/etcd-m3` stuck in `ContainerCreating` with no Pod IP (`svc/etcd-external` refused connections on `:32579/:32580`). Running etcd members under a `StatefulSet` (or Deployment with `Recreate`) instead of bare Pods avoids this in production.
+   After hard-powering off `mc4` during Use Case 3 (unplanned failover), restarting the VM left its bare `pod/etcd-m3` stuck in `ContainerCreating` with no Pod IP (`svc/etcd-external` refused connections on `:32579/:32580`). Running etcd members under a `StatefulSet` (or Deployment with `Recreate`) instead of bare Pods avoids this in production.
 4. **Never overwrite a good CAPI snapshot from an empty MC:**
    The adapter guards `cache_state_to_hyperfleet()` so it never clobbers `capi.json` in the external state store if the source MC currently has `0` `Machine` objects.
