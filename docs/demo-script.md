@@ -157,8 +157,11 @@ print("---\nQuorum: {} ({}/{} voting members UP, leader: {})".format("HEALTHY" i
 
 ## 1. Timed 10–12 Minute Script
 
-### Orientation (1.5 min)
-> **Say:** *"We're going to run three live use cases consecutively on a single Hosted Cluster (`hcp-live-mig`): (1) kill an etcd-only Management Cluster holding the etcd leader to prove Cluster state **RPO = 0** and live repair; (2) live-migrate the Hosted Control Plane (`mc3 → mc4`) for planned maintenance with a ~5s traffic cutover; and (3) the worst-case disaster — kill `mc4` while it hosts both the active HCP and an etcd member, and recover it automatically on `mc3` from HyperFleet's external state."*
+### Overview
+This walkthrough runs three live use cases consecutively on a single Hosted Cluster (`hcp-live-mig`):
+1. Kill an etcd-only Management Cluster holding the etcd leader to prove Cluster state **RPO = 0** and live repair.
+2. Live-migrate the Hosted Control Plane (`mc3 → mc4`) for planned maintenance with a `~5s` traffic cutover.
+3. Worst-case disaster: kill `mc4` while it hosts both the active HCP and an etcd member, and recover it automatically on `mc3` from HyperFleet's external state.
 
 ---
 
@@ -202,7 +205,7 @@ oc -n demo-app scale deploy/hcp-demo-web --replicas=2
 oc -n demo-app get pods -o wide -w   # Ctrl+C once 2/2 Running (0 restarts)
 ```
 
-> **Point to emphasize:** *"Workloads keeping 0 restarts is expected — the real problem solved here is **Hosted Cluster state RPO = 0**. With etcd snapshot backup/restore you lose objects created since the last snapshot; here we didn't lose a single object and we're still writing and scaling live while `mc2` is dead."*
+> **Key takeaway:** Workloads keeping `0` restarts is expected — the problem solved here is **Hosted Cluster state RPO = 0**. With etcd snapshot backup/restore you lose objects created since the last snapshot; here not a single object is lost, and live writes and scaling continue while `mc2` is dead.
 
 #### 1D. Repair etcd onto spare MC `mc1` (zero snapshot/restore)
 
