@@ -63,26 +63,41 @@ etcd_cmd() {
 }
 ```
 
-2. **Load compact `etcd_status` helper** (5-column table + quorum summary, paste in **Bottom pane**):
+2. **Load fast parallel `etcd_status` helper** (~3–4s even with dead MCs; 5-column table + quorum summary, paste in **Bottom pane**):
 ```bash
 etcd_status() {
-  local e="${1:-https://${MC1_IP}:32579,https://${MC2_IP}:32579,https://${MC3_IP}:32579,https://${MC4_IP}:32579}"
-  local s=$(etcd_cmd --dial-timeout=5s --command-timeout=8s --endpoints="$e" endpoint status -w json 2>/dev/null || true)
-  local m=$(etcd_cmd --endpoints="${e#*,}" member list -w json 2>/dev/null || true)
-  python3 -c 'import json,os,sys
-N={os.environ["MC1_IP"]:"mc1",os.environ["MC2_IP"]:"mc2",os.environ["MC3_IP"]:"mc3",os.environ["MC4_IP"]:"mc4"}
-g={x["Endpoint"]:x["Status"] for x in json.loads(sys.argv[2] or "[]")}
-vt=sum(1 for x in json.loads(sys.argv[3] or "{}").get("members",[]) if not x.get("isLearner")); uv,ld=0,"none"
-print("{:<6} {:<22} {:<7} {:<10} DB SIZE".format("MC","ENDPOINT","STATE","ROLE"))
-for ep in sys.argv[1].split(","):
- h=ep[8:]; mc=N.get(h.split(":")[0],"?"); st=g.get(ep)
+  local out=$(oc --kubeconfig="$HUB_KUBECONFIG" \
+    -n hcp-live-mig-infra exec demo-etcdctl-mig -- sh -c "
+F='--cacert=/etc/etcd/tls/ca.crt --cert=/etc/etcd/tls/client.crt --key=/etc/etcd/tls/client.key --dial-timeout=1s --command-timeout=2s'
+for pair in mc1:${MC1_IP} mc2:${MC2_IP} mc3:${MC3_IP} mc4:${MC4_IP}; do
+  n=\${pair%%:*}; ip=\${pair#*:}
+  (etcdctl \$F --endpoints=https://\${ip}:32579 endpoint status -w json 2>/dev/null > /tmp/s_\$n) &
+done
+(etcdctl \$F --endpoints=https://${MC3_IP}:32579,https://${MC4_IP}:32579,https://${MC1_IP}:32579,https://${MC2_IP}:32579 member list -w json 2>/dev/null > /tmp/m) &
+wait
+for n in mc1 mc2 mc3 mc4; do echo ===S_\$n===; cat /tmp/s_\$n 2>/dev/null; done
+echo ===M===; cat /tmp/m 2>/dev/null
+")
+  python3 -c 'import json,os,re,sys
+IPS={"mc1":os.environ["MC1_IP"],"mc2":os.environ["MC2_IP"],"mc3":os.environ["MC3_IP"],"mc4":os.environ["MC4_IP"]}
+raw=sys.argv[1]; g={}
+for n in ("mc1","mc2","mc3","mc4"):
+ m=re.search(rf"===S_{n}===\n(.*?)\n===",raw,re.S)
+ arr=json.loads(m.group(1)) if m and m.group(1).strip() else None
+ if arr: g[n]=arr[0]["Status"]
+mm=re.search(r"===M===\n(.*)",raw,re.S)
+md=json.loads(mm.group(1)) if mm and mm.group(1).strip() else None
+vt=sum(1 for x in (md or {}).get("members",[]) if not x.get("isLearner"))
+uv,ld=0,"none"; print("{:<6} {:<22} {:<7} {:<10} DB SIZE".format("MC","ENDPOINT","STATE","ROLE"))
+for n in ("mc1","mc2","mc3","mc4"):
+ h=f"{IPS[n]}:32579"; st=g.get(n)
  if st:
   il=bool(st.get("leader")) and st["header"]["member_id"]==st["leader"]
   r="LEADER" if il else ("follower" if st.get("leader") else "no-leader")
-  if il: ld=mc
-  uv+=1; print("{:<6} {:<22} {:<7} {:<10} {} MB".format(mc,h,"UP",r,st.get("dbSize",0)//1048576))
- else: print("{:<6} {:<22} {:<7} {:<10} -".format(mc,h,"DOWN","-"))
-print("---\nQuorum: {} ({}/{} voting members UP, leader: {})".format("HEALTHY" if vt and uv>vt//2 and ld!="none" else "LOST",uv,vt or "?",ld))' "$e" "$s" "$m"
+  if il: ld=n
+  uv+=1; print("{:<6} {:<22} {:<7} {:<10} {} MB".format(n,h,"UP",r,st.get("dbSize",0)//1048576))
+ else: print("{:<6} {:<22} {:<7} {:<10} -".format(n,h,"DOWN","-"))
+print("---\nQuorum: {} ({}/{} voting members UP, leader: {})".format("HEALTHY" if vt and uv>vt//2 and ld!="none" else "LOST",uv,vt or "?",ld))' "$out"
 }
 ```
 
