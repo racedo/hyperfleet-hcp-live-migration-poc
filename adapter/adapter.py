@@ -30,6 +30,7 @@ import datetime
 import json
 import os
 import re
+import socket
 import subprocess
 import time
 import urllib.request
@@ -104,6 +105,46 @@ def mc_is_alive(mc):
         return out == f"namespace/{HC_NAMESPACE}"
     except Exception:
         return False
+
+
+def etcd_endpoint_reachable(endpoint, timeout=2.0):
+    """Return True if an https://host:port (or host:port) etcd endpoint accepts a TCP connection."""
+    hostport = endpoint.replace("https://", "").replace("http://", "").split("/")[0]
+    host, _, port_s = hostport.rpartition(":")
+    try:
+        with socket.create_connection((host, int(port_s or ETCD_CLIENT_PORT)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def select_healthy_etcd_endpoint(target_mc, fleet_endpoints=None):
+    """
+    TEMPORARY WORKAROUND while HyperShift's UnmanagedEtcdSpec does not support
+    multiple etcd endpoint URLs (only a single spec.etcd.unmanaged.endpoint string).
+    Prefer target_mc's local etcd member for lowest latency; if it is unreachable
+    (e.g., stateless MC with no local etcd, or local member failed), fall back to
+    the first reachable healthy member from spec.etcd.fleet / MC_IPS.
+    """
+    candidates = [f"https://{MC_IPS[target_mc]}:{ETCD_CLIENT_PORT}"]
+    for ep in (fleet_endpoints or []):
+        url = ep if ep.startswith("https://") else f"https://{ep}"
+        if url not in candidates:
+            candidates.append(url)
+    for ip in MC_IPS.values():
+        url = f"https://{ip}:{ETCD_CLIENT_PORT}"
+        if url not in candidates:
+            candidates.append(url)
+    for url in candidates:
+        if etcd_endpoint_reachable(url):
+            if url != candidates[0]:
+                log(
+                    f"Local etcd {candidates[0]} unreachable on {target_mc}; falling back to healthy fleet endpoint {url} "
+                    "(temporary single-URL unmanaged etcd workaround)"
+                )
+            return url
+    log(f"WARN: No reachable etcd endpoint found in {candidates}; defaulting to {candidates[0]}")
+    return candidates[0]
 
 
 def http_json(method, path, body=None):
@@ -414,18 +455,21 @@ def restore_state_from_hyperfleet(dst_mc, name):
     return hc_json, np_json, capi_snap
 
 
-def wake_target_cp(target_mc, name, hc_json, np_json, vip):
+def wake_target_cp(target_mc, name, hc_json, np_json, vip, fleet_eps=None):
     """Apply unpaused HostedCluster & paused NodePool on target MC and wait for kube-apiserver Ready."""
     ns = f"{HC_NAMESPACE}-{name}"
+    etcd_ep = select_healthy_etcd_endpoint(target_mc, fleet_eps)
     hc_json = clean_meta(hc_json)
     hc_json.pop("status", None)
     hc_json["spec"].pop("pausedUntil", None)
-    hc_json["spec"]["etcd"]["unmanaged"]["endpoint"] = f"https://{MC_IPS[target_mc]}:{ETCD_CLIENT_PORT}"
+    hc_json["spec"]["etcd"]["unmanaged"]["endpoint"] = etcd_ep
     if CAPI_PROVIDER_IMAGE:
         hc_json["metadata"].setdefault("annotations", {})["hypershift.openshift.io/capi-provider-kubevirt-image"] = CAPI_PROVIDER_IMAGE
     oc(target_mc, ["apply", "-f", "-"], stdin_data=json.dumps(hc_json))
-    oc(target_mc, ["-n", HC_NAMESPACE, "patch", "hc", name, "--type=merge", "-p", '{"spec":{"pausedUntil":null}}'], check=False)
-    oc(target_mc, ["-n", ns, "patch", "hostedcontrolplane", name, "--type=merge", "-p", '{"spec":{"pausedUntil":null}}'], check=False)
+    # Explicitly clear pausedUntil and enforce selected healthy etcd endpoint on both HostedCluster and HostedControlPlane
+    patch_body = json.dumps({"spec": {"pausedUntil": None, "etcd": {"unmanaged": {"endpoint": etcd_ep}}}})
+    oc(target_mc, ["-n", HC_NAMESPACE, "patch", "hc", name, "--type=merge", "-p", patch_body], check=False)
+    oc(target_mc, ["-n", ns, "patch", "hostedcontrolplane", name, "--type=merge", "-p", patch_body], check=False)
 
     np_json = clean_meta(np_json)
     np_json.pop("status", None)
@@ -441,7 +485,7 @@ def wake_target_cp(target_mc, name, hc_json, np_json, vip):
         )
         log(f"Woke existing scaled-down core CP deployments on {target_mc}")
 
-    log(f"Target HostedCluster active on {target_mc} (etcd=https://{MC_IPS[target_mc]}:{ETCD_CLIENT_PORT}, VIP={vip})")
+    log(f"Target HostedCluster active on {target_mc} (etcd={etcd_ep}, VIP={vip})")
 
     for _ in range(90):
         ready = oc(target_mc, ["-n", ns, "get", "deploy", "kube-apiserver", "-o", "jsonpath={.status.readyReplicas}"], check=False).strip()
@@ -464,6 +508,7 @@ def migrate_live(cluster):
     spec = cluster.get("spec", {})
     target_mc = spec.get("hostedOnMC")
     vip = spec.get("frontdoorVIP", DEFAULT_FRONTDOOR_VIP)
+    fleet_eps = spec.get("etcd", {}).get("fleet", [])
     if name != CLUSTER_NAME or target_mc not in TARGET_MCS:
         return
 
@@ -475,12 +520,42 @@ def migrate_live(cluster):
 
     if current_mc == target_mc:
         now_ts = time.time()
-        if mc_is_alive(current_mc) and (now_ts - LAST_CACHE_TS.get(name, 0) > STATE_CACHE_INTERVAL_SEC):
-            try:
-                cache_state_to_hyperfleet(current_mc, name)
-                LAST_CACHE_TS[name] = now_ts
-            except Exception as e:
-                log(f"WARN: state cache sync skipped: {e}")
+        if mc_is_alive(current_mc):
+            # Temporary self-heal while HyperShift unmanaged etcd only accepts a single URL:
+            # if the active MC's configured etcd endpoint becomes unreachable, repoint to a healthy fleet member.
+            cur_ep = oc(
+                current_mc,
+                ["-n", HC_NAMESPACE, "get", "hc", name, "-o", "jsonpath={.spec.etcd.unmanaged.endpoint}"],
+                check=False,
+                timeout=8,
+            ).strip()
+            if cur_ep and not etcd_endpoint_reachable(cur_ep):
+                new_ep = select_healthy_etcd_endpoint(current_mc, fleet_eps)
+                if new_ep != cur_ep:
+                    log(
+                        f"Active etcd endpoint {cur_ep} on {current_mc} is unreachable; patching HostedCluster -> {new_ep} "
+                        "(temporary single-URL unmanaged etcd workaround)"
+                    )
+                    oc(
+                        current_mc,
+                        [
+                            "-n",
+                            HC_NAMESPACE,
+                            "patch",
+                            "hc",
+                            name,
+                            "--type=merge",
+                            "-p",
+                            json.dumps({"spec": {"etcd": {"unmanaged": {"endpoint": new_ep}}}}),
+                        ],
+                        check=False,
+                    )
+            if now_ts - LAST_CACHE_TS.get(name, 0) > STATE_CACHE_INTERVAL_SEC:
+                try:
+                    cache_state_to_hyperfleet(current_mc, name)
+                    LAST_CACHE_TS[name] = now_ts
+                except Exception as e:
+                    log(f"WARN: state cache sync skipped: {e}")
         report_status(
             cid,
             gen,
@@ -531,8 +606,8 @@ def migrate_live(cluster):
         hc_json, np_json, capi_snap = restore_state_from_hyperfleet(target_mc, name)
         log(f"Step 1/3 (Failover): Restored PKI + HC/NP/CAPI from external state store -> {target_mc}")
 
-    # 3. Boot/wake HostedControlPlane on target MC against target MC's local etcd member
-    wake_target_cp(target_mc, name, hc_json, np_json, vip)
+    # 3. Boot/wake HostedControlPlane on target MC against local etcd (or healthy fleet fallback)
+    wake_target_cp(target_mc, name, hc_json, np_json, vip, fleet_eps=fleet_eps)
 
     # 4. Cut over HAProxy L4 front-door VIP -> target MC
     t_vip = time.time()
