@@ -15,6 +15,17 @@
   - **`mc2`** (`10.0.0.12`) — `etcd Member 1 (m1 · Leader)` (killed in Use Case 1)
   - **`mc1`** (`10.0.0.11`) — Clean spare MC (etcd repair target in Use Case 1)
 
+> **Lab Note — Standalone HyperShift on SNO (Not Supported in Production):**
+> In Red Hat's supported OpenShift Hosted Control Planes product, the HyperShift Operator is delivered and supported **only via multicluster engine (MCE)**, and **single-node OpenShift (SNO) is not supported as a Management Cluster** (production requires at least 3 worker nodes or a 3-node compact cluster). Accordingly, the downstream `hcp` product CLI intentionally omits the `install` subcommand.
+>
+> For this lab/PoC environment, the HyperShift Operator was installed standalone (without MCE) onto the SNOs using the **upstream `hypershift install` CLI** (`make hypershift` from `openshift/hypershift`), rendering and applying the manifests with:
+> - `--hypershift-image=<hypershift-operator-image>` (Red Hat's MCE `hypershift-rhel9-operator` image)
+> - `--platform-monitoring=None` (`--enable-ocp-cluster-monitoring=false`)
+> - `--private-platform=None`
+> - `--enable-validating-webhook=true`
+> - `--enable-dedicated-request-serving-isolation=true`
+> - Scaled `deploy/operator` in namespace `hypershift` from the default `replicas: 2` down to **`replicas: 1`** for SNO resource constraints.
+
 ---
 
 ## 0. Pre-Demo Setup & Verification Checklist (2–3 min before the session)
