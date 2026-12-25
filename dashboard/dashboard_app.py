@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""
+HyperFleet Multi-Cluster HCP Live Mission Control Dashboard
+Runs inside the Hosted Cluster (hcp-live-mig / demo-app) so the dashboard itself
+proves zero data-plane downtime across etcd leader kills, planned live migrations,
+and unplanned MC disaster failovers.
+
+Zero external dependencies (Python 3 stdlib only).
+Polls in a background thread every 1.5s:
+  1. 4-MC external etcd fleet via mTLS HTTP/JSON gateway (/v3/maintenance/status,
+     /v3/cluster/member/list, /v3/kv/range for /kubernetes.io/configmaps/demo-app/)
+  2. HyperFleet REST API on hub cluster (spec.hostedOnMC, statuses, migrating/failover state)
+  3. In-cluster Kubernetes API (demo-app ConfigMaps & hcp-demo-web pods, with live failover timer)
+"""
+import base64
+import concurrent.futures
+import datetime
+import http.server
+import json
+import os
+import socketserver
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PORT = int(os.environ.get("PORT", "8080"))
+POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "1.5"))
+HYPERFLEET_URL = os.environ.get(
+    "HYPERFLEET_URL",
+    "https://hyperfleet-api.example.com",
+)
+CLUSTER_NAME = os.environ.get("CLUSTER_NAME", "hcp-live-mig")
+DEMO_NS = os.environ.get("DEMO_NAMESPACE", "demo-app")
+POD_NAME = os.environ.get("POD_NAME", os.environ.get("HOSTNAME", "hcp-demo-web"))
+NODE_NAME = os.environ.get("NODE_NAME", "worker")
+
+ETCD_TLS_DIR = os.environ.get("ETCD_TLS_DIR", "/etc/etcd/tls")
+ETCD_MCS = json.loads(
+    os.environ.get(
+        "ETCD_MCS_JSON",
+        '[{"name":"mc1","ip":"10.0.0.11","port":32579,"member":"m0"},'
+        '{"name":"mc2","ip":"10.0.0.12","port":32579,"member":"m1"},'
+        '{"name":"mc3","ip":"10.0.0.13","port":32579,"member":"m2"},'
+        '{"name":"mc4","ip":"10.0.0.14","port":32579,"member":"m3"}]',
+    )
+)
+
+START_TS = time.time()
+LOCK = threading.Lock()
+REQ_COUNT = 0
+
+STATE = {
+    "updated_at": None,
+    "pod_name": POD_NAME,
+    "node_name": NODE_NAME,
+    "uptime_s": 0,
+    "requests_served": 0,
+    "hyperfleet": {
+        "reachable": False,
+        "cluster_id": None,
+        "generation": None,
+        "desired_mc": None,
+        "active_mc": None,
+        "frontdoor_vip": None,
+        "status_state": "UNKNOWN",
+        "reason": "",
+        "message": "",
+        "mode": None,
+        "source_mc": None,
+        "target_mc": None,
+        "dead_mc": None,
+        "last_migration_s": None,
+        "last_vip_cutover_s": None,
+    },
+    "etcd": {
+        "quorum": "UNKNOWN",
+        "up_voting": 0,
+        "total_voting": 0,
+        "leader": "none",
+        "raft_term": None,
+        "revision": None,
+        "members": [],
+        "demo_keys": [],
+    },
+    "k8s": {
+        "reachable": False,
+        "outage_s": 0.0,
+        "last_outage_s": 0.0,
+        "pods": [],
+        "proof_cms": [],
+        "error": None,
+    },
+}
+
+_K8S_DOWN_SINCE = None
+_LAST_K8S_PODS = []
+_LAST_PROOF_CMS = []
+
+# Reusable SSL contexts
+_INSECURE_CTX = ssl.create_default_context()
+_INSECURE_CTX.check_hostname = False
+_INSECURE_CTX.verify_mode = ssl.CERT_NONE
+
+_ETCD_CTX = None
+if os.path.exists(os.path.join(ETCD_TLS_DIR, "client.crt")):
+    _ETCD_CTX = ssl.create_default_context(cafile=os.path.join(ETCD_TLS_DIR, "ca.crt"))
+    _ETCD_CTX.load_cert_chain(
+        certfile=os.path.join(ETCD_TLS_DIR, "client.crt"),
+        keyfile=os.path.join(ETCD_TLS_DIR, "client.key"),
+    )
+
+_K8S_CA = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+_K8S_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+_K8S_CTX = ssl.create_default_context(cafile=_K8S_CA) if os.path.exists(_K8S_CA) else _INSECURE_CTX
+
+
+def _http_json(url, method="GET", body=None, headers=None, ctx=None, timeout=1.5):
+    data = json.dumps(body).encode() if body is not None else None
+    hdrs = dict(headers or {})
+    if data is not None:
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, context=ctx or _INSECURE_CTX, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def poll_hyperfleet():
+    hf = {
+        "reachable": False,
+        "cluster_id": None,
+        "generation": None,
+        "desired_mc": None,
+        "active_mc": None,
+        "frontdoor_vip": None,
+        "status_state": "UNKNOWN",
+        "reason": "",
+        "message": "",
+        "mode": None,
+        "source_mc": None,
+        "target_mc": None,
+        "dead_mc": None,
+        "last_migration_s": None,
+        "last_vip_cutover_s": None,
+    }
+    try:
+        q = urllib.parse.urlencode({"search": f"name='{CLUSTER_NAME}'"})
+        res = _http_json(f"{HYPERFLEET_URL}/api/hyperfleet/v1/clusters?{q}", timeout=2.0)
+        items = res.get("items") or []
+        if not items:
+            return hf
+        c = items[0]
+        cid = c.get("id")
+        spec = c.get("spec") or {}
+        hf["reachable"] = True
+        hf["cluster_id"] = cid
+        hf["generation"] = c.get("generation")
+        hf["desired_mc"] = spec.get("hostedOnMC")
+        hf["frontdoor_vip"] = spec.get("frontdoorVIP")
+
+        st_res = _http_json(f"{HYPERFLEET_URL}/api/hyperfleet/v1/clusters/{cid}/statuses", timeout=2.0)
+        st_items = st_res.get("items") or []
+        if st_items:
+            st = st_items[0]
+            data = st.get("data") or {}
+            conds = st.get("conditions") or []
+            avail_cond = next((x for x in conds if x.get("type") == "Available"), conds[0] if conds else {})
+            reason = avail_cond.get("reason", "")
+            avail = avail_cond.get("status", "")
+            hf["reason"] = reason
+            hf["message"] = avail_cond.get("message", "")
+            hf["active_mc"] = data.get("active_mc") or data.get("target_mc") or hf["desired_mc"]
+            hf["mode"] = data.get("mode")
+            hf["source_mc"] = data.get("source_mc") or data.get("previous_mc")
+            hf["target_mc"] = data.get("target_mc")
+            hf["dead_mc"] = data.get("dead_mc")
+            hf["last_migration_s"] = data.get("migration_seconds") or data.get("failover_seconds")
+            hf["last_vip_cutover_s"] = data.get("vip_cutover_seconds")
+
+            if reason == "FailingOver" or (avail == "False" and data.get("mode") == "unplanned_failover"):
+                hf["status_state"] = "FAILING OVER"
+            elif reason == "Migrating" or (avail == "False" and data.get("mode") == "planned"):
+                hf["status_state"] = "MIGRATING"
+            elif avail == "True":
+                hf["status_state"] = "RUNNING"
+            else:
+                hf["status_state"] = reason.upper() or "RECONCILING"
+    except Exception as exc:
+        hf["message"] = str(exc)[:140]
+    return hf
+
+
+def _probe_etcd_node(mc):
+    base = f"https://{mc['ip']}:{mc['port']}"
+    t0 = time.time()
+    try:
+        st = _http_json(f"{base}/v3/maintenance/status", method="POST", body={}, ctx=_ETCD_CTX, timeout=1.3)
+        lat_ms = round((time.time() - t0) * 1000, 1)
+        hdr = st.get("header") or {}
+        mid = str(hdr.get("member_id", ""))
+        leader_id = str(st.get("leader", ""))
+        is_leader = bool(leader_id) and leader_id != "0" and mid == leader_id
+        is_learner = bool(st.get("isLearner"))
+        role = "learner" if is_learner else ("LEADER" if is_leader else ("follower" if leader_id and leader_id != "0" else "no-leader"))
+        db_mb = round(int(st.get("dbSize", 0)) / (1024 * 1024), 1)
+        in_use_mb = round(int(st.get("dbSizeInUse", 0)) / (1024 * 1024), 1)
+        return {
+            "name": mc["name"],
+            "endpoint": f"{mc['ip']}:{mc['port']}",
+            "base": base,
+            "state": "UP",
+            "role": role,
+            "is_leader": is_leader,
+            "is_learner": is_learner,
+            "db_mb": db_mb,
+            "in_use_mb": in_use_mb,
+            "raft_term": hdr.get("raft_term"),
+            "revision": hdr.get("revision"),
+            "latency_ms": lat_ms,
+        }
+    except Exception:
+        return {
+            "name": mc["name"],
+            "endpoint": f"{mc['ip']}:{mc['port']}",
+            "base": base,
+            "state": "DOWN",
+            "role": "offline",
+            "is_leader": False,
+            "is_learner": False,
+            "db_mb": None,
+            "in_use_mb": None,
+            "raft_term": None,
+            "revision": None,
+            "latency_ms": None,
+        }
+
+
+def poll_etcd():
+    if _ETCD_CTX is None:
+        return {"quorum": "NO_TLS", "up_voting": 0, "total_voting": 0, "leader": "none", "members": [], "demo_keys": []}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ETCD_MCS)) as pool:
+        results = list(pool.map(_probe_etcd_node, ETCD_MCS))
+
+    leader_node = next((r for r in results if r["is_leader"]), None)
+    any_up = leader_node or next((r for r in results if r["state"] == "UP"), None)
+
+    total_voting = 0
+    demo_keys = []
+    if any_up:
+        try:
+            ml = _http_json(f"{any_up['base']}/v3/cluster/member/list", method="POST", body={}, ctx=_ETCD_CTX, timeout=1.3)
+            members = ml.get("members") or []
+            total_voting = sum(1 for m in members if not m.get("isLearner"))
+        except Exception:
+            pass
+        try:
+            # Read demo-app ConfigMap keys directly from etcd (works even while kube-apiserver is failing over!)
+            prefix = f"/kubernetes.io/configmaps/{DEMO_NS}/"
+            end_prefix = f"/kubernetes.io/configmaps/{DEMO_NS}0"
+            kv = _http_json(
+                f"{any_up['base']}/v3/kv/range",
+                method="POST",
+                body={
+                    "key": base64.b64encode(prefix.encode()).decode(),
+                    "range_end": base64.b64encode(end_prefix.encode()).decode(),
+                    "keys_only": True,
+                },
+                ctx=_ETCD_CTX,
+                timeout=1.3,
+            )
+            for item in kv.get("kvs") or []:
+                k = base64.b64decode(item["key"]).decode("utf-8", errors="replace")
+                short = k.rsplit("/", 1)[-1]
+                if short in ("kube-root-ca.crt", "openshift-service-ca.crt", "hcp-demo-dashboard-code"):
+                    continue
+                demo_keys.append(
+                    {
+                        "key": k,
+                        "name": short,
+                        "mod_revision": item.get("mod_revision"),
+                        "create_revision": item.get("create_revision"),
+                        "version": item.get("version"),
+                    }
+                )
+            demo_keys.sort(key=lambda x: int(x.get("mod_revision") or 0), reverse=True)
+        except Exception:
+            pass
+
+    up_voting = sum(1 for r in results if r["state"] == "UP" and not r["is_learner"])
+    needed = (total_voting // 2) + 1 if total_voting else 2
+    if total_voting and up_voting >= needed and leader_node:
+        quorum = "HEALTHY" if up_voting == total_voting else "DEGRADED (QUORUM OK)"
+    else:
+        quorum = "LOST"
+
+    return {
+        "quorum": quorum,
+        "up_voting": up_voting,
+        "total_voting": total_voting,
+        "leader": leader_node["name"] if leader_node else "none",
+        "raft_term": (leader_node or any_up or {}).get("raft_term"),
+        "revision": (leader_node or any_up or {}).get("revision"),
+        "members": [{k: v for k, v in r.items() if k != "base"} for r in results],
+        "demo_keys": demo_keys,
+    }
+
+
+def poll_k8s():
+    global _K8S_DOWN_SINCE, _LAST_K8S_PODS, _LAST_PROOF_CMS
+    host = os.environ.get("KUBERNETES_SERVICE_HOST")
+    port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+    if not host or not os.path.exists(_K8S_TOKEN_PATH):
+        return {"reachable": False, "outage_s": 0.0, "last_outage_s": 0.0, "pods": [], "proof_cms": [], "error": "no in-cluster token"}
+
+    token = open(_K8S_TOKEN_PATH).read().strip()
+    hdrs = {"Authorization": f"Bearer {token}"}
+    base = f"https://{host}:{port}"
+    try:
+        pods_res = _http_json(
+            f"{base}/api/v1/namespaces/{DEMO_NS}/pods?labelSelector=app%3Dhcp-demo-web",
+            headers=hdrs,
+            ctx=_K8S_CTX,
+            timeout=1.8,
+        )
+        cms_res = _http_json(
+            f"{base}/api/v1/namespaces/{DEMO_NS}/configmaps",
+            headers=hdrs,
+            ctx=_K8S_CTX,
+            timeout=1.8,
+        )
+        pods = []
+        for p in pods_res.get("items") or []:
+            cs = (p.get("status") or {}).get("containerStatuses") or [{}]
+            pods.append(
+                {
+                    "name": p["metadata"]["name"],
+                    "node": (p.get("spec") or {}).get("nodeName", "-"),
+                    "ip": (p.get("status") or {}).get("podIP", "-"),
+                    "phase": (p.get("status") or {}).get("phase", "-"),
+                    "ready": bool(cs[0].get("ready")),
+                    "restarts": int(cs[0].get("restartCount", 0)),
+                }
+            )
+        proof_cms = []
+        for cm in cms_res.get("items") or []:
+            cname = cm["metadata"]["name"]
+            if cname in ("kube-root-ca.crt", "openshift-service-ca.crt", "hcp-demo-dashboard-code"):
+                continue
+            proof_cms.append(
+                {
+                    "name": cname,
+                    "created": cm["metadata"].get("creationTimestamp", ""),
+                    "data": cm.get("data") or {},
+                }
+            )
+        proof_cms.sort(key=lambda x: x["created"], reverse=True)
+
+        last_outage = STATE["k8s"]["last_outage_s"]
+        if _K8S_DOWN_SINCE is not None:
+            last_outage = round(time.time() - _K8S_DOWN_SINCE, 1)
+            _K8S_DOWN_SINCE = None
+        _LAST_K8S_PODS = pods
+        _LAST_PROOF_CMS = proof_cms
+        return {
+            "reachable": True,
+            "outage_s": 0.0,
+            "last_outage_s": last_outage,
+            "pods": pods,
+            "proof_cms": proof_cms,
+            "error": None,
+        }
+    except Exception as exc:
+        now = time.time()
+        if _K8S_DOWN_SINCE is None:
+            _K8S_DOWN_SINCE = now
+        return {
+            "reachable": False,
+            "outage_s": round(now - _K8S_DOWN_SINCE, 1),
+            "last_outage_s": STATE["k8s"]["last_outage_s"],
+            "pods": _LAST_K8S_PODS,
+            "proof_cms": _LAST_PROOF_CMS,
+            "error": str(exc)[:140],
+        }
+
+
+def collector_loop():
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        while True:
+            t0 = time.time()
+            f_hf = pool.submit(poll_hyperfleet)
+            f_etcd = pool.submit(poll_etcd)
+            f_k8s = pool.submit(poll_k8s)
+            hf = f_hf.result()
+            et = f_etcd.result()
+            k8 = f_k8s.result()
+            with LOCK:
+                STATE["updated_at"] = datetime.datetime.utcnow().strftime("%H:%M:%S UTC")
+                STATE["uptime_s"] = int(time.time() - START_TS)
+                STATE["requests_served"] = REQ_COUNT
+                STATE["hyperfleet"] = hf
+                STATE["etcd"] = et
+                STATE["k8s"] = k8
+            elapsed = time.time() - t0
+            time.sleep(max(0.2, POLL_INTERVAL - elapsed))
+
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HyperFleet Multi-Cluster HCP — Live Mission Control</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --card: #131a26;
+    --border: #233044;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --red: #ee0000;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --blue: #38bdf8;
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); padding: 18px 22px; line-height: 1.4;
+  }
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; border-bottom: 2px solid var(--red); padding-bottom: 12px; margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .dot { width: 14px; height: 14px; border-radius: 50%; background: var(--green); box-shadow: 0 0 12px var(--green); animation: pulse 1.6s infinite; }
+  .brand h1 { font-size: 1.35rem; font-weight: 700; letter-spacing: 0.2px; }
+  .brand span { color: var(--muted); font-size: 0.9rem; font-weight: 400; }
+  .dataplane-pill {
+    display: flex; gap: 14px; align-items: center; background: #0f2419; border: 1px solid #1e5638;
+    padding: 7px 14px; border-radius: 999px; font-size: 0.88rem; font-family: ui-monospace, SFMono-Regular, monospace;
+  }
+  .dataplane-pill strong { color: var(--green); }
+  .grid-top { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; margin-bottom: 16px; }
+  @media (max-width: 980px) { .grid-top { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px;
+  }
+  .card-hdr {
+    display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;
+  }
+  .card-title { font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); font-weight: 700; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px;
+    font-size: 0.8rem; font-weight: 700; letter-spacing: 0.4px; text-transform: uppercase;
+  }
+  .b-green { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(34,197,94,0.45); }
+  .b-amber { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.5); animation: pulse 1.1s infinite; }
+  .b-red { background: rgba(239,68,68,0.2); color: #f87171; border: 1px solid rgba(239,68,68,0.55); animation: pulse 0.9s infinite; }
+  .b-blue { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.45); }
+  .b-muted { background: rgba(139,155,180,0.12); color: var(--muted); border: 1px solid var(--border); }
+  .hcp-hero { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; justify-content: space-between; }
+  .mc-big { font-size: 2.3rem; font-weight: 800; color: var(--blue); font-family: ui-monospace, monospace; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 10px; font-size: 0.88rem; color: var(--muted); }
+  .meta-row code { color: var(--text); background: #0d131d; padding: 2px 6px; border-radius: 5px; }
+  .mc-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
+  @media (max-width: 980px) { .mc-grid { grid-template-columns: repeat(2, 1fr); } }
+  .mc-card {
+    background: var(--card); border: 1.5px solid var(--border); border-radius: 12px; padding: 14px 15px;
+    transition: border-color 0.25s, box-shadow 0.25s;
+  }
+  .mc-card.is-hcp { border-color: var(--blue); box-shadow: 0 0 18px rgba(56,189,248,0.18); }
+  .mc-card.is-down { border-color: rgba(239,68,68,0.45); opacity: 0.72; }
+  .mc-card.is-leader { border-color: var(--green); }
+  .mc-card.is-hcp.is-leader { border-color: var(--blue); box-shadow: 0 0 18px rgba(34,197,94,0.22); }
+  .mc-name { font-size: 1.25rem; font-weight: 800; font-family: ui-monospace, monospace; }
+  .mc-ip { font-size: 0.78rem; color: var(--muted); font-family: ui-monospace, monospace; margin-bottom: 10px; }
+  .mc-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; min-height: 26px; }
+  .mc-stats { font-size: 0.8rem; color: var(--muted); font-family: ui-monospace, monospace; display: flex; justify-content: space-between; }
+  .grid-bottom { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; }
+  @media (max-width: 980px) { .grid-bottom { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th { text-align: left; color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 0.76rem; text-transform: uppercase; }
+  td { padding: 7px 8px; border-bottom: 1px solid rgba(35,48,68,0.55); font-family: ui-monospace, monospace; vertical-align: top; }
+  .kv-pill { display: inline-block; background: #0d131d; border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; margin: 1px 4px 1px 0; font-size: 0.78rem; color: #cbd5e1; }
+  .empty { color: var(--muted); font-style: italic; padding: 14px 4px; font-size: 0.86rem; }
+  .banner-warn {
+    background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.5); color: #fcd34d;
+    padding: 8px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 0.85rem; font-weight: 600;
+  }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <div class="dot" id="liveDot"></div>
+      <h1>HyperFleet Multi-Cluster HCP <span>— Live Mission Control (running inside hcp-live-mig)</span></h1>
+    </div>
+    <div class="dataplane-pill">
+      <span>DATA PLANE: <strong>LIVE</strong></span>
+      <span>Uptime: <strong id="uptime">0s</strong></span>
+      <span>Pod: <strong id="podName">-</strong></span>
+      <span>Clock: <strong id="clock">-</strong></span>
+    </div>
+  </div>
+
+  <div class="grid-top">
+    <div class="card">
+      <div class="card-hdr">
+        <div class="card-title">Hosted Control Plane Placement (HyperFleet API)</div>
+        <span class="badge b-muted" id="hfBadge">LOADING</span>
+      </div>
+      <div class="hcp-hero">
+        <div>
+          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Active Management Cluster</div>
+          <div class="mc-big" id="activeMc">-</div>
+        </div>
+        <div style="text-align:right;">
+          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Desired (spec.hostedOnMC)</div>
+          <div style="font-size:1.35rem;font-weight:700;font-family:ui-monospace,monospace;" id="desiredMc">-</div>
+        </div>
+      </div>
+      <div class="meta-row">
+        <span>Cluster: <code id="clusterName">hcp-live-mig</code></span>
+        <span>VIP: <code id="vip">-</code></span>
+        <span>Gen: <code id="gen">-</code></span>
+        <span>Last Cutover: <code id="cutover">-</code></span>
+      </div>
+      <div style="margin-top:8px;font-size:0.82rem;color:var(--muted);" id="hfMsg"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <div class="card-title">External 3-MC Etcd Quorum</div>
+        <span class="badge b-muted" id="quorumBadge">CHECKING</span>
+      </div>
+      <div class="hcp-hero">
+        <div>
+          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Current Raft Leader</div>
+          <div class="mc-big" style="color:var(--green);" id="etcdLeader">-</div>
+        </div>
+        <div style="text-align:right;">
+          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Voting Members</div>
+          <div style="font-size:1.5rem;font-weight:800;font-family:ui-monospace,monospace;" id="etcdVotes">- / -</div>
+        </div>
+      </div>
+      <div class="meta-row">
+        <span>Raft Term: <code id="raftTerm">-</code></span>
+        <span>Revision: <code id="etcdRev">-</code></span>
+        <span>K8s API: <code id="k8sStatus">-</code></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="mc-grid" id="mcGrid"></div>
+
+  <div class="grid-bottom">
+    <div class="card">
+      <div class="card-hdr">
+        <div class="card-title">RPO = 0 Proof Store (Live Etcd DB Keys &amp; K8s ConfigMaps)</div>
+        <span class="badge b-blue" id="proofCount">0 PROOFS</span>
+      </div>
+      <div id="apiWarn" class="banner-warn" style="display:none;"></div>
+      <table>
+        <thead>
+          <tr><th>ConfigMap / Etcd Key</th><th>Etcd Rev</th><th>Decrypted Payload (K8s API)</th></tr>
+        </thead>
+        <tbody id="proofBody"><tr><td colspan="3" class="empty">Waiting for proof ConfigMaps (create in demo-app)...</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <div class="card-title">Live Data Plane Pods (demo-app / hcp-demo-web)</div>
+        <span class="badge b-green" id="podCount">0 PODS</span>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Pod</th><th>Worker Node</th><th>Restarts</th><th>State</th></tr>
+        </thead>
+        <tbody id="podBody"><tr><td colspan="4" class="empty">Loading pods...</td></tr></tbody>
+      </table>
+      <div style="margin-top:12px;font-size:0.78rem;color:var(--muted);">
+        Served directly from <code>hcp-live-mig</code> worker VMs on OpenShift Virtualization. Even if the active Management Cluster is hard-killed, this dashboard keeps ticking without dropping a single request.
+      </div>
+    </div>
+  </div>
+
+<script>
+function fmtUptime(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h ? `${h}h ${m}m ${sec}s` : (m ? `${m}m ${sec}s` : `${sec}s`);
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function refresh() {
+  try {
+    const res = await fetch('/api/state', {cache: 'no-store'});
+    const d = await res.json();
+    document.getElementById('uptime').textContent = fmtUptime(d.uptime_s || 0);
+    document.getElementById('podName').textContent = d.pod_name || '-';
+    document.getElementById('clock').textContent = d.updated_at || '-';
+
+    // HyperFleet panel
+    const hf = d.hyperfleet || {};
+    const hfBadge = document.getElementById('hfBadge');
+    let stText = hf.status_state || 'UNKNOWN';
+    if (stText === 'MIGRATING' && hf.source_mc && hf.target_mc) stText = `MIGRATING ${hf.source_mc} → ${hf.target_mc}`;
+    if (stText === 'FAILING OVER' && hf.dead_mc && hf.target_mc) stText = `FAILOVER ${hf.dead_mc} → ${hf.target_mc}`;
+    hfBadge.textContent = stText;
+    hfBadge.className = 'badge ' + (hf.status_state === 'RUNNING' ? 'b-green' : (hf.status_state === 'MIGRATING' ? 'b-amber' : 'b-red'));
+    document.getElementById('activeMc').textContent = hf.active_mc || '-';
+    document.getElementById('desiredMc').textContent = hf.desired_mc || '-';
+    document.getElementById('vip').textContent = hf.frontdoor_vip || '-';
+    document.getElementById('gen').textContent = hf.generation != null ? hf.generation : '-';
+    document.getElementById('cutover').textContent = hf.last_vip_cutover_s != null ? `${hf.last_vip_cutover_s}s VIP (${hf.last_migration_s}s total)` : '—';
+    document.getElementById('hfMsg').textContent = hf.message || '';
+
+    // Etcd panel
+    const et = d.etcd || {};
+    const qb = document.getElementById('quorumBadge');
+    qb.textContent = et.quorum || 'UNKNOWN';
+    qb.className = 'badge ' + (et.quorum === 'HEALTHY' ? 'b-green' : (String(et.quorum).startsWith('DEGRADED') ? 'b-amber' : 'b-red'));
+    document.getElementById('etcdLeader').textContent = et.leader || 'none';
+    document.getElementById('etcdVotes').textContent = `${et.up_voting || 0} / ${et.total_voting || '?'}`;
+    document.getElementById('raftTerm').textContent = et.raft_term || '-';
+    document.getElementById('etcdRev').textContent = et.revision || '-';
+
+    // K8s status
+    const k8 = d.k8s || {};
+    const ks = document.getElementById('k8sStatus');
+    const warn = document.getElementById('apiWarn');
+    if (k8.reachable) {
+      ks.textContent = k8.last_outage_s > 0 ? `CONNECTED (last failover: ${k8.last_outage_s}s)` : 'CONNECTED';
+      ks.style.color = '#4ade80';
+      warn.style.display = 'none';
+    } else {
+      ks.textContent = `RECONNECTING (${k8.outage_s}s)`;
+      ks.style.color = '#fbbf24';
+      warn.style.display = 'block';
+      warn.textContent = `Control-plane failover in progress — kube-apiserver unreachable for ${k8.outage_s}s. Data plane stays LIVE and raw etcd keys below continue streaming directly from surviving quorum!`;
+    }
+
+    // 4-MC cards
+    const grid = document.getElementById('mcGrid');
+    grid.innerHTML = (et.members || []).map(m => {
+      const isHcp = hf.active_mc === m.name;
+      const isTarget = (hf.status_state === 'MIGRATING' || hf.status_state === 'FAILING OVER') && hf.target_mc === m.name;
+      const isUp = m.state === 'UP';
+      const cls = ['mc-card', isHcp ? 'is-hcp' : '', m.is_leader ? 'is-leader' : '', !isUp ? 'is-down' : ''].join(' ');
+      let badges = '';
+      badges += isUp ? '<span class="badge b-green">ETCD UP</span>' : '<span class="badge b-red">ETCD DOWN</span>';
+      if (m.is_leader) badges += '<span class="badge b-green">LEADER</span>';
+      else if (isUp) badges += `<span class="badge b-muted">${esc(m.role)}</span>`;
+      if (isHcp && hf.status_state === 'RUNNING') badges += '<span class="badge b-blue">HCP ACTIVE</span>';
+      else if (isTarget) badges += '<span class="badge b-amber">HCP TARGET</span>';
+      return `<div class="${cls}">
+        <div class="mc-name">${esc(m.name)}</div>
+        <div class="mc-ip">${esc(m.endpoint)}</div>
+        <div class="mc-badges">${badges}</div>
+        <div class="mc-stats">
+          <span>DB: ${m.db_mb != null ? m.db_mb + ' MB' : '—'}</span>
+          <span>RTT: ${m.latency_ms != null ? m.latency_ms + ' ms' : '—'}</span>
+        </div>
+      </div>`;
+    }).join('');
+
+    // Proof ConfigMaps + raw etcd keys merged
+    const cmMap = {};
+    (k8.proof_cms || []).forEach(c => { cmMap[c.name] = c; });
+    const etKeys = et.demo_keys || [];
+    const seen = new Set();
+    const rows = [];
+    etKeys.forEach(k => {
+      seen.add(k.name);
+      rows.push({ name: k.name, rev: k.mod_revision, data: (cmMap[k.name] || {}).data || null });
+    });
+    (k8.proof_cms || []).forEach(c => {
+      if (!seen.has(c.name)) rows.push({ name: c.name, rev: '—', data: c.data });
+    });
+    document.getElementById('proofCount').textContent = `${rows.length} PROOF${rows.length === 1 ? '' : 'S'}`;
+    const pb = document.getElementById('proofBody');
+    if (!rows.length) {
+      pb.innerHTML = '<tr><td colspan="3" class="empty">No proof ConfigMaps yet — run Demo 1 (pre-kill-proof) to see live etcd writes appear here!</td></tr>';
+    } else {
+      pb.innerHTML = rows.map(r => {
+        const kvs = r.data
+          ? Object.entries(r.data).map(([k, v]) => `<span class="kv-pill">${esc(k)}=${esc(v)}</span>`).join('')
+          : '<span style="color:var(--muted)">(encrypted in etcd — awaiting K8s API)</span>';
+        return `<tr><td style="color:#7dd3fc;font-weight:700;">${esc(r.name)}</td><td>${esc(r.rev)}</td><td>${kvs}</td></tr>`;
+      }).join('');
+    }
+
+    // Pods table
+    const pods = k8.pods || [];
+    document.getElementById('podCount').textContent = `${pods.length} POD${pods.length === 1 ? '' : 'S'}`;
+    const podBody = document.getElementById('podBody');
+    podBody.innerHTML = pods.map(p => `<tr>
+      <td>${esc(p.name)}</td>
+      <td style="color:var(--muted);">${esc(p.node)}</td>
+      <td style="color:${p.restarts === 0 ? '#4ade80' : '#f87171'};font-weight:700;">${p.restarts}</td>
+      <td><span class="badge ${p.ready ? 'b-green' : 'b-amber'}">${p.ready ? 'READY' : esc(p.phase)}</span></td>
+    </tr>`).join('') || '<tr><td colspan="4" class="empty">No pods reported</td></tr>';
+  } catch (e) {
+    console.error(e);
+  }
+}
+refresh();
+setInterval(refresh, 1500);
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return  # quiet access logs
+
+    def do_GET(self):
+        global REQ_COUNT
+        REQ_COUNT += 1
+        if self.path.startswith("/api/state"):
+            with LOCK:
+                payload = json.dumps(STATE).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+        elif self.path.startswith("/healthz"):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        else:
+            body = HTML_PAGE.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+
+class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+if __name__ == "__main__":
+    t = threading.Thread(target=collector_loop, daemon=True)
+    t.start()
+    print(f"[hcp-demo-dashboard] Listening on :{PORT} (pod={POD_NAME}, node={NODE_NAME})", flush=True)
+    ThreadedHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
