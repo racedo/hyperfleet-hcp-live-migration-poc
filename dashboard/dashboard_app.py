@@ -62,6 +62,8 @@ STATE = {
         "reachable": False,
         "cluster_id": None,
         "generation": None,
+        "observed_generation": None,
+        "adapter": None,
         "desired_mc": None,
         "active_mc": None,
         "frontdoor_vip": None,
@@ -133,6 +135,8 @@ def poll_hyperfleet():
         "reachable": False,
         "cluster_id": None,
         "generation": None,
+        "observed_generation": None,
+        "adapter": None,
         "desired_mc": None,
         "active_mc": None,
         "frontdoor_vip": None,
@@ -170,9 +174,11 @@ def poll_hyperfleet():
             avail_cond = next((x for x in conds if x.get("type") == "Available"), conds[0] if conds else {})
             reason = avail_cond.get("reason", "")
             avail = avail_cond.get("status", "")
+            hf["adapter"] = st.get("adapter")
+            hf["observed_generation"] = st.get("observed_generation")
             hf["reason"] = reason
             hf["message"] = avail_cond.get("message", "")
-            hf["active_mc"] = data.get("active_mc") or data.get("target_mc") or hf["desired_mc"]
+            hf["active_mc"] = data.get("active_mc") or data.get("source_mc") or data.get("dead_mc") or hf["desired_mc"]
             hf["mode"] = data.get("mode")
             hf["source_mc"] = data.get("source_mc") or data.get("previous_mc")
             hf["target_mc"] = data.get("target_mc")
@@ -530,18 +536,20 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
       <div class="hcp-hero">
         <div>
-          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Active Management Cluster</div>
+          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Observed Status (active_mc)</div>
           <div class="mc-big" id="activeMc">-</div>
+          <div style="font-size:0.78rem;color:var(--muted);font-family:ui-monospace,monospace;">observed_gen: <strong id="obsGen" style="color:var(--text);">-</strong></div>
         </div>
         <div style="text-align:right;">
-          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Desired (spec.hostedOnMC)</div>
-          <div style="font-size:1.35rem;font-weight:700;font-family:ui-monospace,monospace;" id="desiredMc">-</div>
+          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Desired Spec (spec.hostedOnMC)</div>
+          <div style="font-size:1.7rem;font-weight:800;font-family:ui-monospace,monospace;" id="desiredMc">-</div>
+          <div style="font-size:0.78rem;color:var(--muted);font-family:ui-monospace,monospace;">generation: <strong id="gen" style="color:var(--text);">-</strong></div>
         </div>
       </div>
       <div class="meta-row">
         <span>Cluster: <code id="clusterName">hcp-live-mig</code></span>
+        <span>Adapter: <code id="adapterName">-</code></span>
         <span>VIP: <code id="vip">-</code></span>
-        <span>Gen: <code id="gen">-</code></span>
         <span>Last Cutover: <code id="cutover">-</code></span>
       </div>
       <div style="margin-top:8px;font-size:0.82rem;color:var(--muted);" id="hfMsg"></div>
@@ -632,6 +640,8 @@ async function refresh() {
     document.getElementById('desiredMc').textContent = hf.desired_mc || '-';
     document.getElementById('vip').textContent = hf.frontdoor_vip || '-';
     document.getElementById('gen').textContent = hf.generation != null ? hf.generation : '-';
+    document.getElementById('obsGen').textContent = hf.observed_generation != null ? hf.observed_generation : '-';
+    document.getElementById('adapterName').textContent = hf.adapter || '-';
     document.getElementById('cutover').textContent = hf.last_vip_cutover_s != null ? `${hf.last_vip_cutover_s}s VIP (${hf.last_migration_s}s total)` : '—';
     document.getElementById('hfMsg').textContent = hf.message || '';
 
