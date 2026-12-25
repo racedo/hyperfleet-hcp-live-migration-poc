@@ -483,7 +483,17 @@ HTML_PAGE = """<!DOCTYPE html>
   .b-blue { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.45); }
   .b-muted { background: rgba(139,155,180,0.12); color: var(--muted); border: 1px solid var(--border); }
   .hcp-hero { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; justify-content: space-between; }
-  .mc-big { font-size: 2.3rem; font-weight: 800; color: var(--blue); font-family: ui-monospace, monospace; }
+  .hf-flow { display: grid; grid-template-columns: 1fr auto 1fr; gap: 14px; align-items: center; margin: 6px 0 12px; }
+  .hf-stage { background: #0d131d; border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
+  .hf-stage.right { text-align: right; }
+  .hf-lbl { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.8px; font-weight: 700; }
+  .hf-gen { font-size: 0.76rem; color: var(--muted); font-family: ui-monospace, monospace; margin-top: 2px; }
+  .hf-arrow { text-align: center; padding: 0 6px; }
+  .hf-arrow-line { font-size: 1.15rem; font-weight: 800; color: var(--green); letter-spacing: 1px; }
+  .hf-arrow-line.warn { color: var(--amber); animation: pulse 1s infinite; }
+  .hf-arrow-line.err { color: #f87171; animation: pulse 0.8s infinite; }
+  .hf-arrow-sub { font-size: 0.72rem; color: var(--muted); font-family: ui-monospace, monospace; margin-top: 2px; }
+  .mc-big { font-size: 2.15rem; font-weight: 800; color: var(--blue); font-family: ui-monospace, monospace; line-height: 1.15; }
   .meta-row { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 10px; font-size: 0.88rem; color: var(--muted); }
   .meta-row code { color: var(--text); background: #0d131d; padding: 2px 6px; border-radius: 5px; }
   .mc-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
@@ -531,28 +541,30 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="grid-top">
     <div class="card">
       <div class="card-hdr">
-        <div class="card-title">Hosted Control Plane Placement (HyperFleet API)</div>
+        <div class="card-title">HyperFleet Fleet Control Plane</div>
         <span class="badge b-muted" id="hfBadge">LOADING</span>
       </div>
-      <div class="hcp-hero">
-        <div>
-          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Observed Status (active_mc)</div>
+      <div class="hf-flow">
+        <div class="hf-stage">
+          <div class="hf-lbl">Intent (API)</div>
+          <div class="mc-big" style="color:var(--text);" id="desiredMc">-</div>
+          <div class="hf-gen">gen <strong id="gen" style="color:var(--text);">-</strong></div>
+        </div>
+        <div class="hf-arrow">
+          <div class="hf-arrow-line" id="hfArrow">───▶</div>
+          <div class="hf-arrow-sub" id="hfArrowSub">hypershift</div>
+        </div>
+        <div class="hf-stage right">
+          <div class="hf-lbl">Running On (Reality)</div>
           <div class="mc-big" id="activeMc">-</div>
-          <div style="font-size:0.78rem;color:var(--muted);font-family:ui-monospace,monospace;">observed_gen: <strong id="obsGen" style="color:var(--text);">-</strong></div>
-        </div>
-        <div style="text-align:right;">
-          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Desired Spec (spec.hostedOnMC)</div>
-          <div style="font-size:1.7rem;font-weight:800;font-family:ui-monospace,monospace;" id="desiredMc">-</div>
-          <div style="font-size:0.78rem;color:var(--muted);font-family:ui-monospace,monospace;">generation: <strong id="gen" style="color:var(--text);">-</strong></div>
+          <div class="hf-gen">gen <strong id="obsGen" style="color:var(--text);">-</strong></div>
         </div>
       </div>
-      <div class="meta-row">
-        <span>Cluster: <code id="clusterName">hcp-live-mig</code></span>
-        <span>Adapter: <code id="adapterName">-</code></span>
-        <span>VIP: <code id="vip">-</code></span>
-        <span>Last Cutover: <code id="cutover">-</code></span>
+      <div class="meta-row" style="margin-top:4px;">
+        <span>Front-door VIP: <code id="vip">-</code></span>
+        <span>State Store: <code>external (hub)</code></span>
+        <span id="cutoverWrap" style="display:none;">Last Cutover: <code id="cutover">-</code></span>
       </div>
-      <div style="margin-top:8px;font-size:0.82rem;color:var(--muted);" id="hfMsg"></div>
     </div>
 
     <div class="card">
@@ -628,22 +640,32 @@ async function refresh() {
     document.getElementById('podName').textContent = d.pod_name || '-';
     document.getElementById('clock').textContent = d.updated_at || '-';
 
-    // HyperFleet panel
+    // HyperFleet panel (Intent -> Adapter -> Reality)
     const hf = d.hyperfleet || {};
     const hfBadge = document.getElementById('hfBadge');
-    let stText = hf.status_state || 'UNKNOWN';
-    if (stText === 'MIGRATING' && hf.source_mc && hf.target_mc) stText = `MIGRATING ${hf.source_mc} → ${hf.target_mc}`;
-    if (stText === 'FAILING OVER' && hf.dead_mc && hf.target_mc) stText = `FAILOVER ${hf.dead_mc} → ${hf.target_mc}`;
+    const hfArrow = document.getElementById('hfArrow');
+    const hfArrowSub = document.getElementById('hfArrowSub');
+    const inSync = hf.status_state === 'RUNNING' && hf.desired_mc && hf.desired_mc === hf.active_mc && hf.generation === hf.observed_generation;
+    let stText = inSync ? 'IN SYNC' : (hf.status_state || 'UNKNOWN');
+    if (hf.status_state === 'MIGRATING' && hf.source_mc && hf.target_mc) stText = `MIGRATING ${hf.source_mc} → ${hf.target_mc}`;
+    if (hf.status_state === 'FAILING OVER' && hf.dead_mc && hf.target_mc) stText = `DISASTER FAILOVER ${hf.dead_mc} → ${hf.target_mc}`;
     hfBadge.textContent = stText;
-    hfBadge.className = 'badge ' + (hf.status_state === 'RUNNING' ? 'b-green' : (hf.status_state === 'MIGRATING' ? 'b-amber' : 'b-red'));
+    hfBadge.className = 'badge ' + (inSync ? 'b-green' : (hf.status_state === 'MIGRATING' ? 'b-amber' : 'b-red'));
+    hfArrow.textContent = inSync ? '── ✓ ──▶' : (hf.status_state === 'MIGRATING' ? '── ⚡ ──▶' : '── 🔥 ──▶');
+    hfArrow.className = 'hf-arrow-line' + (inSync ? '' : (hf.status_state === 'MIGRATING' ? ' warn' : ' err'));
+    hfArrowSub.textContent = (hf.adapter || 'hypershift') + (inSync ? ' · reconciled' : ' · reconciling');
     document.getElementById('activeMc').textContent = hf.active_mc || '-';
     document.getElementById('desiredMc').textContent = hf.desired_mc || '-';
     document.getElementById('vip').textContent = hf.frontdoor_vip || '-';
     document.getElementById('gen').textContent = hf.generation != null ? hf.generation : '-';
     document.getElementById('obsGen').textContent = hf.observed_generation != null ? hf.observed_generation : '-';
-    document.getElementById('adapterName').textContent = hf.adapter || '-';
-    document.getElementById('cutover').textContent = hf.last_vip_cutover_s != null ? `${hf.last_vip_cutover_s}s VIP (${hf.last_migration_s}s total)` : '—';
-    document.getElementById('hfMsg').textContent = hf.message || '';
+    const cw = document.getElementById('cutoverWrap');
+    if (hf.last_vip_cutover_s != null) {
+      cw.style.display = 'inline';
+      document.getElementById('cutover').textContent = `${hf.last_vip_cutover_s}s VIP (${hf.last_migration_s}s total)`;
+    } else {
+      cw.style.display = 'none';
+    }
 
     // Etcd panel
     const et = d.etcd || {};
