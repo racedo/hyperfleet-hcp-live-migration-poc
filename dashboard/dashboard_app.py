@@ -96,6 +96,7 @@ STATE = {
 }
 
 _K8S_DOWN_SINCE = None
+_K8S_CONSEC_FAILS = 0
 _LAST_K8S_PODS = []
 _LAST_PROOF_CMS = []
 
@@ -309,7 +310,7 @@ def poll_etcd():
 
 
 def poll_k8s():
-    global _K8S_DOWN_SINCE, _LAST_K8S_PODS, _LAST_PROOF_CMS
+    global _K8S_DOWN_SINCE, _K8S_CONSEC_FAILS, _LAST_K8S_PODS, _LAST_PROOF_CMS
     host = os.environ.get("KUBERNETES_SERVICE_HOST")
     port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
     if not host or not os.path.exists(_K8S_TOKEN_PATH):
@@ -323,13 +324,13 @@ def poll_k8s():
             f"{base}/api/v1/namespaces/{DEMO_NS}/pods?labelSelector=app%3Dhcp-demo-web",
             headers=hdrs,
             ctx=_K8S_CTX,
-            timeout=1.8,
+            timeout=3.5,
         )
         cms_res = _http_json(
             f"{base}/api/v1/namespaces/{DEMO_NS}/configmaps",
             headers=hdrs,
             ctx=_K8S_CTX,
-            timeout=1.8,
+            timeout=3.5,
         )
         pods = []
         for p in pods_res.get("items") or []:
@@ -359,9 +360,10 @@ def poll_k8s():
         proof_cms.sort(key=lambda x: x["created"], reverse=True)
 
         last_outage = STATE["k8s"]["last_outage_s"]
-        if _K8S_DOWN_SINCE is not None:
+        if _K8S_DOWN_SINCE is not None and _K8S_CONSEC_FAILS >= 2:
             last_outage = round(time.time() - _K8S_DOWN_SINCE, 1)
-            _K8S_DOWN_SINCE = None
+        _K8S_DOWN_SINCE = None
+        _K8S_CONSEC_FAILS = 0
         _LAST_K8S_PODS = pods
         _LAST_PROOF_CMS = proof_cms
         return {
@@ -374,8 +376,20 @@ def poll_k8s():
         }
     except Exception as exc:
         now = time.time()
+        _K8S_CONSEC_FAILS += 1
         if _K8S_DOWN_SINCE is None:
             _K8S_DOWN_SINCE = now
+        # Ignore a single transient slow response (e.g. brief etcd fsync jitter on nested SNO VMs);
+        # require 2 consecutive failures before flagging an active control-plane outage.
+        if _K8S_CONSEC_FAILS < 2:
+            return {
+                "reachable": True,
+                "outage_s": 0.0,
+                "last_outage_s": STATE["k8s"]["last_outage_s"],
+                "pods": _LAST_K8S_PODS,
+                "proof_cms": _LAST_PROOF_CMS,
+                "error": None,
+            }
         return {
             "reachable": False,
             "outage_s": round(now - _K8S_DOWN_SINCE, 1),
