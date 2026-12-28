@@ -119,7 +119,7 @@ All three use cases run live on one unified Hosted Cluster (`hcp-live-mig`) with
 > **Division of state:** Cluster runtime data (Deployments, ConfigMaps, Secrets) lives in 3-MC etcd (`RPO = 0`). Control-plane pods on each MC are 100% stateless and disposable.
 
 1. **Cluster & NodePool intent:** `HostedCluster` & `NodePool` specs, release image version, target placement (`spec.hostedOnMC`) in PostgreSQL.
-2. **PKI & signing keys:** Root CAs, API/serving certs, ServiceAccount signing keys (production: Vault/KMS via `ExternalSecret` + `spec.pki`).
+2. **PKI & signing keys:** Root CAs, API/serving certs, ServiceAccount signing keys — cached in PostgreSQL (`adapter_state`) so any MC preserves the exact same cluster identity.
 3. **CAPI & infra objects:** Full 7-kind CAPI hierarchy (`Cluster`, `KubevirtCluster`, `KubevirtMachineTemplate`, `MachineDeployment`, `MachineSet`, `Machine`, `KubevirtMachine`) so the new MC adopts live workers with **zero VM recreation**.
 4. **Endpoint & observed status:** Fixed HCP VIP (`spec.frontdoorVIP`), observed active MC (`active_mc`), automated LB cutover, exact same kubeconfig.
 
