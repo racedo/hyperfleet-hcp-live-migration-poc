@@ -27,13 +27,18 @@
 >     --enable-dedicated-request-serving-isolation=true
 >   oc -n hypershift scale deploy/operator --replicas=1
 >   ```
-> - **2. HostedCluster creation (selects KubeVirt):** External KubeVirt sets `spec.platform.type: KubeVirt` so worker VMs run on the hub outside the SNO MCs:
->   ```bash
->   hcp create cluster kubevirt \
->     --name hcp-live-mig \
->     --infra-kubeconfig-file <hub.kubeconfig> \
->     --infra-namespace hcp-live-mig-infra \
->     ...
+> - **2. HostedCluster creation (selects KubeVirt):** Applied directly as `HostedCluster` / `NodePool` YAML (`oc apply`) rather than via `hcp`/`hypershift create`, so it can specify external KubeVirt, `Unmanaged` etcd, `SingleReplica`, and fixed front-door `NodePort`s *(equivalent CLI: `hcp create cluster kubevirt`)*:
+>   ```yaml
+>   spec:
+>     controllerAvailabilityPolicy: SingleReplica
+>     platform:
+>       type: KubeVirt
+>       kubevirt:
+>         credentials:
+>           infraKubeConfigSecret: { name: hub-infra-kubeconfig, key: kubeconfig }
+>           infraNamespace: hcp-live-mig-infra
+>     etcd:
+>       managementType: Unmanaged
 >   ```
 
 ---
