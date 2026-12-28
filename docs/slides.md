@@ -18,7 +18,7 @@ paginate: true
 ### Resilient HCPs beyond one management cluster
 
 - **The customer blocker:** Why enterprise buyers still view the management cluster as a single point of failure.
-- **HyperFleet in plain terms:** A reusable lifecycle building block — *air traffic control above the runways*.
+- **HyperFleet in plain terms:** A SQL-backed lifecycle controller that reconciles desired and observed cluster state across management clusters.
 - **Multi-Cluster HCP architecture:** Combining HyperShift `Unmanaged` etcd with fleet-wide lifecycle orchestration.
 - **Evidence and open gaps:** What the PoC proved live and the engineering gaps to close for production.
 
@@ -53,7 +53,7 @@ paginate: true
 
 ## HyperFleet in Plain Terms
 
-> **"HyperFleet is air traffic control — not another runway."**
+> **"HyperFleet separates desired cluster state from where the control plane runs."**
 
 ### A SQL-backed lifecycle engine built to run anywhere
 
