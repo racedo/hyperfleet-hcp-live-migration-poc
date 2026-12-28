@@ -44,9 +44,9 @@ paginate: true
 
 | What already survives today | Where the real SPOF gap remains |
 | :--- | :--- |
-| MC API outages do not stop running clusters | Losing MC workers stops hosted cluster APIs |
-| Data-plane workloads keep running on MC loss | Deploys, scaling, and upgrades pause |
-| MC API loss leaves hosted APIs serving | Cold DR loses writes since last snapshot (`RPO > 0`) |
+| Hosted workloads are decoupled from the management cluster | Losing the MC takes down hosted cluster APIs |
+| Data-plane workloads keep serving traffic on full MC loss | Deploys, scaling, and upgrades pause |
+| Worker nodes stay up, isolated from MC failures | Cold DR loses writes since last snapshot (`RPO > 0`) |
 | Backup/restore recovers HCPs onto any MC | Cold MC recovery still requires manual rebuild steps |
 
 ---
