@@ -36,9 +36,12 @@ import time
 import urllib.request
 
 import pika
+import psycopg2
+from psycopg2.extras import Json
 
 HF_API = os.environ.get("HYPERFLEET_API_URL", "http://hyperfleet-api.hyperfleet-system.svc:8000")
 BROKER_URL = os.environ["BROKER_RABBITMQ_URL"]
+ADAPTER_STATE_DB_URL = os.environ["ADAPTER_STATE_DB_URL"]
 EXCHANGE = os.environ.get("BROKER_EXCHANGE", "hyperfleet-system-clusters")
 QUEUE = os.environ.get("BROKER_QUEUE", "adapter-hypershift-live-mig")
 ADAPTER_NAME = os.environ.get("ADAPTER_NAME", "hypershift")
@@ -271,16 +274,62 @@ def clean_meta(obj):
     return obj
 
 
-def state_ns(name):
-    return f"hyperfleet-state-{name}"
+def db_conn():
+    """Connect to the adapter's dedicated PostgreSQL database (isolated from hyperfleet DB per ADR-0026)."""
+    return psycopg2.connect(ADAPTER_STATE_DB_URL, connect_timeout=8)
+
+
+def get_snapshot_summary(name):
+    """Return live recovery snapshot counts and last migration metadata from PostgreSQL adapter_state DB."""
+    try:
+        with db_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT pki_count, capi_count, to_char(updated_at AT TIME ZONE 'UTC', 'HH24:MI:SS\" UTC\"'), last_migration "
+                "FROM hcp_recovery_snapshots WHERE cluster_name = %s",
+                (name,),
+            )
+            row = cur.fetchone()
+            if row:
+                res = {
+                    "state_store": "PostgreSQL (adapter_state)",
+                    "cached_pki_secrets": row[0],
+                    "cached_capi_objects": row[1],
+                    "cached_manifests": 2,
+                    "last_backup_time": row[2],
+                }
+                if row[3]:
+                    res["last_migration"] = row[3]
+                return res
+    except Exception as e:
+        log(f"WARN: could not read snapshot summary from PostgreSQL: {e}")
+    return {}
+
+
+def record_last_migration(name, from_mc, to_mc, mode, total_s, vip_s):
+    """Persist last migration/failover summary in PostgreSQL adapter_state DB so it survives steady-state reconciles."""
+    meta = {
+        "from_mc": from_mc,
+        "to_mc": to_mc,
+        "mode": mode,
+        "total_s": total_s,
+        "vip_s": vip_s,
+        "at": datetime.datetime.utcnow().strftime("%H:%M:%S UTC"),
+    }
+    try:
+        with db_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE hcp_recovery_snapshots SET last_migration = %s WHERE cluster_name = %s",
+                (Json(meta), name),
+            )
+            conn.commit()
+    except Exception as e:
+        log(f"WARN: could not persist last_migration: {e}")
+    return meta
 
 
 def cache_state_to_hyperfleet(src_mc, name):
-    """Persist PKI secrets + HostedCluster + NodePool + full 7-kind CAPI snapshot outside all MCs."""
-    sns = state_ns(name)
+    """Persist PKI secrets + HostedCluster + NodePool + full 7-kind CAPI snapshot in PostgreSQL adapter_state DB (ADR-0026)."""
     ns = f"{HC_NAMESPACE}-{name}"
-    oc(INFRA_CLUSTER, ["create", "ns", sns], check=False)
-
     raw = oc(src_mc, ["-n", ns, "get", "secrets", "-o", "json"])
     items = json.loads(raw).get("items", [])
     bundle = []
@@ -291,11 +340,9 @@ def cache_state_to_hyperfleet(src_mc, name):
         if sname.startswith("sh.helm.") or sname.startswith("builder-") or sname.startswith("default-token"):
             continue
         sec = clean_meta(sec)
-        sec["metadata"]["namespace"] = sns
+        sec["metadata"].pop("namespace", None)
         sec.pop("status", None)
         bundle.append(sec)
-    if bundle:
-        oc(INFRA_CLUSTER, ["apply", "-f", "-"], stdin_data=json.dumps({"apiVersion": "v1", "kind": "List", "items": bundle}), check=False)
 
     hc_json = clean_meta(json.loads(oc(src_mc, ["-n", HC_NAMESPACE, "get", "hc", name, "-o", "json"])))
     hc_json.pop("status", None)
@@ -308,37 +355,38 @@ def cache_state_to_hyperfleet(src_mc, name):
         if out.strip():
             capi_snap[res] = json.loads(out).get("items", [])
 
-    # Preserve existing non-empty CAPI snapshot if source MC currently has 0 Machines
+    # Preserve existing non-empty CAPI snapshot in PostgreSQL if source MC currently has 0 Machines
     if not capi_snap.get("machine.cluster.x-k8s.io"):
-        prev_raw = oc(
-            INFRA_CLUSTER,
-            ["-n", sns, "get", "cm", "cluster-manifests", "-o", r"jsonpath={.data.capi\.json}"],
-            check=False,
-        )
-        if prev_raw.strip():
-            try:
-                prev_capi = json.loads(prev_raw)
-                if prev_capi.get("machine.cluster.x-k8s.io"):
-                    log(f"Preserving existing CAPI snapshot in {INFRA_CLUSTER}/{sns} (source {src_mc} had 0 Machines)")
-                    capi_snap = prev_capi
-            except Exception:
-                pass
+        try:
+            with db_conn() as conn, conn.cursor() as cur:
+                cur.execute("SELECT capi_objects FROM hcp_recovery_snapshots WHERE cluster_name = %s", (name,))
+                row = cur.fetchone()
+                if row and row[0] and row[0].get("machine.cluster.x-k8s.io"):
+                    log(f"Preserving existing CAPI snapshot in PostgreSQL adapter_state (source {src_mc} had 0 Machines)")
+                    capi_snap = row[0]
+        except Exception:
+            pass
 
-    cm = {
-        "apiVersion": "v1",
-        "kind": "ConfigMap",
-        "metadata": {"name": "cluster-manifests", "namespace": sns},
-        "data": {
-            "hostedcluster.json": json.dumps(hc_json),
-            "nodepool.json": json.dumps(np_json),
-            "capi.json": json.dumps(capi_snap),
-            "source_mc": src_mc,
-            "synced_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        },
-    }
-    oc(INFRA_CLUSTER, ["apply", "-f", "-"], stdin_data=json.dumps(cm))
     capi_count = sum(len(v) for v in capi_snap.values())
-    log(f"Cached {len(bundle)} PKI secrets + HC/NP + {capi_count} CAPI objects from {src_mc} into {INFRA_CLUSTER}/{sns}")
+    with db_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO hcp_recovery_snapshots
+              (cluster_name, pki_secrets, hosted_cluster, node_pool, capi_objects, pki_count, capi_count, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+            ON CONFLICT (cluster_name) DO UPDATE SET
+              pki_secrets = EXCLUDED.pki_secrets,
+              hosted_cluster = EXCLUDED.hosted_cluster,
+              node_pool = EXCLUDED.node_pool,
+              capi_objects = EXCLUDED.capi_objects,
+              pki_count = EXCLUDED.pki_count,
+              capi_count = EXCLUDED.capi_count,
+              updated_at = NOW()
+            """,
+            (name, Json(bundle), Json(hc_json), Json(np_json), Json(capi_snap), len(bundle), capi_count),
+        )
+        conn.commit()
+    log(f"Cached {len(bundle)} PKI secrets + HC/NP + {capi_count} CAPI objects from {src_mc} into PostgreSQL (adapter_state DB)")
     return hc_json, np_json, capi_snap
 
 
@@ -428,30 +476,28 @@ def unpause_target_capi(dst_mc, name):
 
 
 def restore_state_from_hyperfleet(dst_mc, name):
-    """Restore PKI secrets + load HC/NP/CAPI manifests from external state store (zero dependency on source MC)."""
-    sns = state_ns(name)
+    """Restore PKI secrets + load HC/NP/CAPI manifests from PostgreSQL adapter_state DB (zero K8s hub dependency)."""
     ns = f"{HC_NAMESPACE}-{name}"
     oc(dst_mc, ["create", "ns", ns], check=False)
-    raw = oc(INFRA_CLUSTER, ["-n", sns, "get", "secrets", "-o", "json"])
-    items = json.loads(raw).get("items", [])
+    with db_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT pki_secrets, hosted_cluster, node_pool, capi_objects "
+            "FROM hcp_recovery_snapshots WHERE cluster_name = %s",
+            (name,),
+        )
+        row = cur.fetchone()
+    if not row:
+        raise RuntimeError(f"No recovery snapshot found in PostgreSQL adapter_state for {name}")
+    pki_items, hc_json, np_json, capi_snap = row
     bundle = []
-    for sec in items:
-        if sec.get("type") == "kubernetes.io/service-account-token":
-            continue
-        sname = sec["metadata"]["name"]
-        if sname.startswith("builder-") or sname.startswith("default-token"):
-            continue
-        sec = clean_meta(sec)
+    for sec in pki_items:
+        sec = clean_meta(json.loads(json.dumps(sec)))
         sec["metadata"]["namespace"] = ns
         sec.pop("status", None)
         bundle.append(sec)
     if bundle:
         oc(dst_mc, ["apply", "-f", "-"], stdin_data=json.dumps({"apiVersion": "v1", "kind": "List", "items": bundle}), check=False)
-    cm = json.loads(oc(INFRA_CLUSTER, ["-n", sns, "get", "cm", "cluster-manifests", "-o", "json"]))
-    hc_json = json.loads(cm["data"]["hostedcluster.json"])
-    np_json = json.loads(cm["data"]["nodepool.json"])
-    capi_snap = json.loads(cm["data"].get("capi.json", "{}"))
-    log(f"Restored {len(bundle)} PKI secrets + loaded HC/NP/CAPI manifests from {INFRA_CLUSTER}/{sns} -> {dst_mc}/{ns}")
+    log(f"Restored {len(bundle)} PKI secrets + loaded HC/NP/CAPI manifests from PostgreSQL (adapter_state DB) -> {dst_mc}/{ns}")
     return hc_json, np_json, capi_snap
 
 
@@ -520,6 +566,7 @@ def migrate_live(cluster):
 
     if current_mc == target_mc:
         now_ts = time.time()
+        cur_ep = ""
         if mc_is_alive(current_mc):
             # Temporary self-heal while HyperShift unmanaged etcd only accepts a single URL:
             # if the active MC's configured etcd endpoint becomes unreachable, repoint to a healthy fleet member.
@@ -550,19 +597,24 @@ def migrate_live(cluster):
                         ],
                         check=False,
                     )
+                    cur_ep = new_ep
             if now_ts - LAST_CACHE_TS.get(name, 0) > STATE_CACHE_INTERVAL_SEC:
                 try:
                     cache_state_to_hyperfleet(current_mc, name)
                     LAST_CACHE_TS[name] = now_ts
                 except Exception as e:
                     log(f"WARN: state cache sync skipped: {e}")
+        extra = {"active_mc": target_mc, "frontdoor_vip": vip}
+        if cur_ep:
+            extra["etcd_endpoint"] = cur_ep.replace("https://", "")
+        extra.update(get_snapshot_summary(name))
         report_status(
             cid,
             gen,
             True,
             "Reconciled",
             f"HostedCluster {name} active on {target_mc} behind VIP {vip}",
-            {"active_mc": target_mc, "frontdoor_vip": vip},
+            extra,
         )
         return
 
@@ -578,7 +630,7 @@ def migrate_live(cluster):
             False,
             "Migrating",
             f"Planned live migration of {name}: {current_mc} -> {target_mc}",
-            {"mode": "planned", "source_mc": current_mc, "target_mc": target_mc},
+            {"mode": "planned", "source_mc": current_mc, "target_mc": target_mc, "started_at": t0, **get_snapshot_summary(name)},
         )
         # 1. Pause source HostedCluster, NodePool, and CAPI
         oc(current_mc, ["-n", HC_NAMESPACE, "patch", "hc", name, "--type=merge", "-p", '{"spec":{"pausedUntil":"true"}}'])
@@ -601,7 +653,7 @@ def migrate_live(cluster):
             False,
             "FailingOver",
             f"Source MC {current_mc} is DEAD; failing over {name} -> {target_mc} from external state",
-            {"mode": "unplanned_failover", "dead_mc": current_mc, "target_mc": target_mc},
+            {"mode": "unplanned_failover", "dead_mc": current_mc, "target_mc": target_mc, "started_at": t0, **get_snapshot_summary(name)},
         )
         hc_json, np_json, capi_snap = restore_state_from_hyperfleet(target_mc, name)
         log(f"Step 1/3 (Failover): Restored PKI + HC/NP/CAPI from external state store -> {target_mc}")
@@ -630,6 +682,7 @@ def migrate_live(cluster):
 
     elapsed = round(time.time() - t0, 1)
     if source_alive:
+        last_mig = record_last_migration(name, current_mc, target_mc, "planned", elapsed, vip_s)
         log(f"Step 5/5: Scaled down {len(deploys)} CP deployments on {current_mc} & unpaused CAPI/NodePool on {target_mc}. PLANNED LIVE MIGRATION COMPLETE in {elapsed}s (VIP cutover {vip_s}s)!")
         report_status(
             cid,
@@ -645,9 +698,12 @@ def migrate_live(cluster):
                 "vip_cutover_seconds": vip_s,
                 "migration_seconds": elapsed,
                 "capi_unpaused": capi_ok,
+                "last_migration": last_mig,
+                **get_snapshot_summary(name),
             },
         )
     else:
+        last_mig = record_last_migration(name, current_mc, target_mc, "unplanned_failover", elapsed, vip_s)
         log(f"Step 3/3 (Failover): UNPLANNED DISASTER FAILOVER COMPLETE ({current_mc} DEAD -> {target_mc}) in {elapsed}s (VIP cutover {vip_s}s)!")
         report_status(
             cid,
@@ -663,6 +719,8 @@ def migrate_live(cluster):
                 "vip_cutover_seconds": vip_s,
                 "failover_seconds": elapsed,
                 "capi_unpaused": capi_ok,
+                "last_migration": last_mig,
+                **get_snapshot_summary(name),
             },
         )
 

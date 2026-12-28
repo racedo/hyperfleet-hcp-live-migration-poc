@@ -19,6 +19,12 @@ Proof of concept demonstrating **Day-2 multi-Management-Cluster portability and 
 
 ![Multi-Cluster HCP + HyperFleet Architecture](docs/images/architecture-diagram.svg)
 
+## Live Mission Control Dashboard
+
+The `demo-app` running inside the Hosted Cluster serves a live zero-dependency dashboard ([`dashboard/dashboard_app.py`](dashboard/dashboard_app.py)) displaying HyperFleet Intent vs. Observed state, the external Unmanaged etcd quorum, all 4 SNO Management Clusters, RPO = 0 proof ConfigMaps, and live data-plane pods — staying online right through planned migrations and unplanned MC kills:
+
+![Live Mission Control Dashboard during unplanned disaster failover](docs/images/dashboard-live-mission-control.jpg)
+
 > Presentation deck: **[`docs/slides.md`](docs/slides.md)** · Step-by-step live demo runbook: **[`docs/demo-script.md`](docs/demo-script.md)**.
 
 ```mermaid

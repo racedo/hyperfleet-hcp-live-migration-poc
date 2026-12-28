@@ -18,6 +18,7 @@ import datetime
 import http.server
 import json
 import os
+import socket
 import socketserver
 import ssl
 import threading
@@ -27,7 +28,7 @@ import urllib.parse
 import urllib.request
 
 PORT = int(os.environ.get("PORT", "8080"))
-POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "1.5"))
+POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "1.0"))
 HYPERFLEET_URL = os.environ.get(
     "HYPERFLEET_URL",
     "https://hyperfleet-api.example.com",
@@ -60,13 +61,24 @@ STATE = {
     "requests_served": 0,
     "hyperfleet": {
         "reachable": False,
+        "total_clusters": 0,
         "cluster_id": None,
+        "release": None,
         "generation": None,
         "observed_generation": None,
         "adapter": None,
         "desired_mc": None,
         "active_mc": None,
         "frontdoor_vip": None,
+        "observed_vip": None,
+        "etcd_fleet": [],
+        "etcd_mgmt_type": None,
+        "observed_etcd_endpoint": None,
+        "state_store": None,
+        "cached_pki_secrets": None,
+        "cached_capi_objects": None,
+        "cached_manifests": None,
+        "last_backup_time": None,
         "status_state": "UNKNOWN",
         "reason": "",
         "message": "",
@@ -76,6 +88,8 @@ STATE = {
         "dead_mc": None,
         "last_migration_s": None,
         "last_vip_cutover_s": None,
+        "migration_elapsed_s": None,
+        "last_migration": None,
     },
     "etcd": {
         "quorum": "UNKNOWN",
@@ -101,6 +115,8 @@ _K8S_DOWN_SINCE = None
 _K8S_CONSEC_FAILS = 0
 _LAST_K8S_PODS = []
 _LAST_PROOF_CMS = []
+_ETCD_FAILS = {}
+_ETCD_LAST_OK = {}
 
 # Reusable SSL contexts
 _INSECURE_CTX = ssl.create_default_context()
@@ -133,13 +149,24 @@ def _http_json(url, method="GET", body=None, headers=None, ctx=None, timeout=1.5
 def poll_hyperfleet():
     hf = {
         "reachable": False,
+        "total_clusters": 0,
         "cluster_id": None,
+        "release": None,
         "generation": None,
         "observed_generation": None,
         "adapter": None,
         "desired_mc": None,
         "active_mc": None,
         "frontdoor_vip": None,
+        "observed_vip": None,
+        "etcd_fleet": [],
+        "etcd_mgmt_type": None,
+        "observed_etcd_endpoint": None,
+        "state_store": None,
+        "cached_pki_secrets": None,
+        "cached_capi_objects": None,
+        "cached_manifests": None,
+        "last_backup_time": None,
         "status_state": "UNKNOWN",
         "reason": "",
         "message": "",
@@ -149,21 +176,27 @@ def poll_hyperfleet():
         "dead_mc": None,
         "last_migration_s": None,
         "last_vip_cutover_s": None,
+        "migration_elapsed_s": None,
+        "last_migration": None,
     }
     try:
-        q = urllib.parse.urlencode({"search": f"name='{CLUSTER_NAME}'"})
-        res = _http_json(f"{HYPERFLEET_URL}/api/hyperfleet/v1/clusters?{q}", timeout=2.0)
-        items = res.get("items") or []
-        if not items:
+        all_res = _http_json(f"{HYPERFLEET_URL}/api/hyperfleet/v1/clusters", timeout=2.0)
+        all_items = all_res.get("items") or []
+        hf["total_clusters"] = len(all_items)
+        c = next((x for x in all_items if x.get("name") == CLUSTER_NAME), None)
+        if not c:
             return hf
-        c = items[0]
         cid = c.get("id")
         spec = c.get("spec") or {}
         hf["reachable"] = True
         hf["cluster_id"] = cid
+        hf["release"] = spec.get("release")
         hf["generation"] = c.get("generation")
         hf["desired_mc"] = spec.get("hostedOnMC")
         hf["frontdoor_vip"] = spec.get("frontdoorVIP")
+        etcd_spec = spec.get("etcd") or {}
+        hf["etcd_fleet"] = etcd_spec.get("fleet") or []
+        hf["etcd_mgmt_type"] = etcd_spec.get("managementType")
 
         st_res = _http_json(f"{HYPERFLEET_URL}/api/hyperfleet/v1/clusters/{cid}/statuses", timeout=2.0)
         st_items = st_res.get("items") or []
@@ -179,17 +212,29 @@ def poll_hyperfleet():
             hf["reason"] = reason
             hf["message"] = avail_cond.get("message", "")
             hf["active_mc"] = data.get("active_mc") or data.get("source_mc") or data.get("dead_mc") or hf["desired_mc"]
+            hf["observed_vip"] = data.get("frontdoor_vip") or hf["frontdoor_vip"]
+            hf["observed_etcd_endpoint"] = data.get("etcd_endpoint")
+            hf["state_store"] = data.get("state_store")
+            hf["cached_pki_secrets"] = data.get("cached_pki_secrets")
+            hf["cached_capi_objects"] = data.get("cached_capi_objects")
+            hf["cached_manifests"] = data.get("cached_manifests")
+            hf["last_backup_time"] = data.get("last_backup_time")
             hf["mode"] = data.get("mode")
             hf["source_mc"] = data.get("source_mc") or data.get("previous_mc")
             hf["target_mc"] = data.get("target_mc")
             hf["dead_mc"] = data.get("dead_mc")
             hf["last_migration_s"] = data.get("migration_seconds") or data.get("failover_seconds")
             hf["last_vip_cutover_s"] = data.get("vip_cutover_seconds")
+            hf["last_migration"] = data.get("last_migration")
 
             if reason == "FailingOver" or (avail == "False" and data.get("mode") == "unplanned_failover"):
                 hf["status_state"] = "FAILING OVER"
+                if data.get("started_at"):
+                    hf["migration_elapsed_s"] = int(max(0, time.time() - float(data["started_at"])))
             elif reason == "Migrating" or (avail == "False" and data.get("mode") == "planned"):
                 hf["status_state"] = "MIGRATING"
+                if data.get("started_at"):
+                    hf["migration_elapsed_s"] = int(max(0, time.time() - float(data["started_at"])))
             elif avail == "True":
                 hf["status_state"] = "RUNNING"
             else:
@@ -199,11 +244,21 @@ def poll_hyperfleet():
     return hf
 
 
+def _probe_mc_api(ip, port=6443, timeout=1.2):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def _probe_etcd_node(mc):
+    name = mc["name"]
     base = f"https://{mc['ip']}:{mc['port']}"
+    mc_online = _probe_mc_api(mc["ip"], 6443)
     t0 = time.time()
     try:
-        st = _http_json(f"{base}/v3/maintenance/status", method="POST", body={}, ctx=_ETCD_CTX, timeout=1.3)
+        st = _http_json(f"{base}/v3/maintenance/status", method="POST", body={}, ctx=_ETCD_CTX, timeout=2.5)
         lat_ms = round((time.time() - t0) * 1000, 1)
         hdr = st.get("header") or {}
         mid = str(hdr.get("member_id", ""))
@@ -213,8 +268,10 @@ def _probe_etcd_node(mc):
         role = "learner" if is_learner else ("LEADER" if is_leader else ("follower" if leader_id and leader_id != "0" else "no-leader"))
         db_mb = round(int(st.get("dbSize", 0)) / (1024 * 1024), 1)
         in_use_mb = round(int(st.get("dbSizeInUse", 0)) / (1024 * 1024), 1)
-        return {
-            "name": mc["name"],
+        rec = {
+            "name": name,
+            "ip": mc["ip"],
+            "mc_online": mc_online,
             "endpoint": f"{mc['ip']}:{mc['port']}",
             "base": base,
             "state": "UP",
@@ -227,13 +284,26 @@ def _probe_etcd_node(mc):
             "revision": hdr.get("revision"),
             "latency_ms": lat_ms,
         }
+        _ETCD_FAILS[name] = 0
+        _ETCD_LAST_OK[name] = rec
+        return rec
     except Exception:
+        _ETCD_FAILS[name] = _ETCD_FAILS.get(name, 0) + 1
+        # If the SNO VM is still ONLINE and this is just a single transient fsync timeout,
+        # keep the last known UP state to avoid false Quorum LOST flashes.
+        # If the VM was killed (mc_online is False), report DOWN immediately.
+        if mc_online and _ETCD_FAILS[name] < 2 and name in _ETCD_LAST_OK:
+            prev = dict(_ETCD_LAST_OK[name])
+            prev["mc_online"] = mc_online
+            return prev
         return {
-            "name": mc["name"],
+            "name": name,
+            "ip": mc["ip"],
+            "mc_online": mc_online,
             "endpoint": f"{mc['ip']}:{mc['port']}",
             "base": base,
             "state": "DOWN",
-            "role": "offline",
+            "role": "spare" if mc_online else "offline",
             "is_leader": False,
             "is_learner": False,
             "db_mb": None,
@@ -483,16 +553,22 @@ HTML_PAGE = """<!DOCTYPE html>
   .b-blue { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.45); }
   .b-muted { background: rgba(139,155,180,0.12); color: var(--muted); border: 1px solid var(--border); }
   .hcp-hero { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; justify-content: space-between; }
-  .hf-flow { display: grid; grid-template-columns: 1fr auto 1fr; gap: 14px; align-items: center; margin: 6px 0 12px; }
-  .hf-stage { background: #0d131d; border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
-  .hf-stage.right { text-align: right; }
-  .hf-lbl { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.8px; font-weight: 700; }
-  .hf-gen { font-size: 0.76rem; color: var(--muted); font-family: ui-monospace, monospace; margin-top: 2px; }
-  .hf-arrow { text-align: center; padding: 0 6px; }
-  .hf-arrow-line { font-size: 1.15rem; font-weight: 800; color: var(--green); letter-spacing: 1px; }
+  .hf-flow { display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; align-items: stretch; margin-top: 4px; }
+  .hf-stage { background: #0d131d; border: 1px solid var(--border); border-radius: 10px; padding: 11px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .hf-stage-hdr { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(35,48,68,0.7); padding-bottom: 5px; margin-bottom: 2px; }
+  .hf-lbl { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.7px; font-weight: 700; }
+  .hf-gen { font-size: 0.74rem; color: var(--muted); font-family: ui-monospace, monospace; }
+  .hf-kv { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 0.84rem; }
+  .hf-k { color: var(--muted); }
+  .hf-v { font-family: ui-monospace, monospace; font-weight: 700; color: var(--text); text-align: right; }
+  .hf-v.big { font-size: 1.35rem; font-weight: 800; }
+  .hf-v.blue { color: var(--blue); }
+  .hf-v.green { color: #4ade80; }
+  .hf-arrow { display: flex; flex-direction: column; justify-content: center; text-align: center; padding: 0 4px; }
+  .hf-arrow-line { font-size: 1.1rem; font-weight: 800; color: var(--green); letter-spacing: 1px; white-space: nowrap; }
   .hf-arrow-line.warn { color: var(--amber); animation: pulse 1s infinite; }
   .hf-arrow-line.err { color: #f87171; animation: pulse 0.8s infinite; }
-  .hf-arrow-sub { font-size: 0.72rem; color: var(--muted); font-family: ui-monospace, monospace; margin-top: 2px; }
+  .hf-arrow-sub { font-size: 0.7rem; color: var(--muted); font-family: ui-monospace, monospace; margin-top: 3px; }
   .mc-big { font-size: 2.15rem; font-weight: 800; color: var(--blue); font-family: ui-monospace, monospace; line-height: 1.15; }
   .meta-row { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 10px; font-size: 0.88rem; color: var(--muted); }
   .meta-row code { color: var(--text); background: #0d131d; padding: 2px 6px; border-radius: 5px; }
@@ -541,55 +617,65 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="grid-top">
     <div class="card">
       <div class="card-hdr">
-        <div class="card-title">HyperFleet Fleet Control Plane</div>
+        <div class="card-title">HyperFleet · Intent &amp; Observed Store (PostgreSQL)</div>
         <span class="badge b-muted" id="hfBadge">LOADING</span>
       </div>
       <div class="hf-flow">
         <div class="hf-stage">
-          <div class="hf-lbl">Intent (API)</div>
-          <div class="mc-big" style="color:var(--text);" id="desiredMc">-</div>
-          <div class="hf-gen">gen <strong id="gen" style="color:var(--text);">-</strong></div>
+          <div class="hf-stage-hdr">
+            <span class="hf-lbl">Intent (Spec)</span>
+            <span class="hf-gen">gen <strong id="gen" style="color:var(--text);">-</strong></span>
+          </div>
+          <div class="hf-kv"><span class="hf-k">Management Cluster</span><span class="hf-v big" id="desiredMc">-</span></div>
+          <div class="hf-kv"><span class="hf-k">Front-door VIP</span><span class="hf-v" id="desiredVip">-</span></div>
+          <div class="hf-kv"><span class="hf-k">Etcd Mode</span><span class="hf-v" id="etcdMode">-</span></div>
+          <div class="hf-kv"><span class="hf-k">Etcd Fleet</span><span class="hf-v" id="etcdFleet">-</span></div>
         </div>
         <div class="hf-arrow">
           <div class="hf-arrow-line" id="hfArrow">───▶</div>
           <div class="hf-arrow-sub" id="hfArrowSub">hypershift</div>
         </div>
-        <div class="hf-stage right">
-          <div class="hf-lbl">Running On (Reality)</div>
-          <div class="mc-big" id="activeMc">-</div>
-          <div class="hf-gen">gen <strong id="obsGen" style="color:var(--text);">-</strong></div>
+        <div class="hf-stage">
+          <div class="hf-stage-hdr">
+            <span class="hf-lbl">Observed (Status)</span>
+            <span class="hf-gen">gen <strong id="obsGen" style="color:var(--text);">-</strong></span>
+          </div>
+          <div class="hf-kv"><span class="hf-k">Active MC</span><span class="hf-v big blue" id="activeMc">-</span></div>
+          <div class="hf-kv"><span class="hf-k">Front-door VIP</span><span class="hf-v" id="observedVip">-</span></div>
+          <div class="hf-kv"><span class="hf-k">Etcd Endpoint</span><span class="hf-v" id="observedEtcd">-</span></div>
+          <div class="hf-kv"><span class="hf-k">Recovery DB</span><span class="hf-v" id="snapSummary">-</span></div>
         </div>
       </div>
-      <div class="meta-row" style="margin-top:4px;">
-        <span>Front-door VIP: <code id="vip">-</code></span>
-        <span>State Store: <code>external (hub)</code></span>
-        <span id="cutoverWrap" style="display:none;">Last Cutover: <code id="cutover">-</code></span>
+      <div id="migFooter" style="display:flex;justify-content:space-between;align-items:center;margin-top:9px;padding-top:7px;border-top:1px solid rgba(35,48,68,0.65);font-size:0.8rem;color:var(--muted);font-family:ui-monospace,monospace;">
+        <span id="migElapsed" style="display:none;color:#fbbf24;font-weight:700;"></span>
+        <span id="lastMigText" style="margin-left:auto;">Last Live Migration: <strong style="color:var(--text);">—</strong></span>
       </div>
     </div>
 
     <div class="card">
       <div class="card-hdr">
-        <div class="card-title">External 3-MC Etcd Quorum</div>
+        <div class="card-title">External Etcd Quorum (Unmanaged)</div>
         <span class="badge b-muted" id="quorumBadge">CHECKING</span>
       </div>
-      <div class="hcp-hero">
-        <div>
-          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Current Raft Leader</div>
-          <div class="mc-big" style="color:var(--green);" id="etcdLeader">-</div>
-        </div>
-        <div style="text-align:right;">
-          <div style="font-size:0.78rem;color:var(--muted);text-transform:uppercase;">Voting Members</div>
-          <div style="font-size:1.5rem;font-weight:800;font-family:ui-monospace,monospace;" id="etcdVotes">- / -</div>
-        </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:0.84rem;color:var(--muted);font-family:ui-monospace,monospace;">
+        <span>Leader: <strong style="color:#4ade80;font-size:1rem;" id="etcdLeader">-</strong></span>
+        <span>Voting: <strong style="color:var(--text);" id="etcdVotes">- / -</strong></span>
+        <span>Term: <strong style="color:var(--text);" id="raftTerm">-</strong></span>
       </div>
-      <div class="meta-row">
-        <span>Raft Term: <code id="raftTerm">-</code></span>
+      <table>
+        <thead>
+          <tr><th>Node</th><th>Endpoint</th><th>State</th><th>Role</th><th>DB</th></tr>
+        </thead>
+        <tbody id="etcdBody"><tr><td colspan="5" class="empty">Polling etcd...</td></tr></tbody>
+      </table>
+      <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:0.78rem;color:var(--muted);font-family:ui-monospace,monospace;">
         <span>Revision: <code id="etcdRev">-</code></span>
-        <span>K8s API: <code id="k8sStatus">-</code></span>
+        <span>K8s API: <strong id="k8sStatus">-</strong></span>
       </div>
     </div>
   </div>
 
+  <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:1px;color:var(--muted);font-weight:700;margin:2px 0 8px 2px;">Management Clusters (4 × 1-Node OpenShift SNO)</div>
   <div class="mc-grid" id="mcGrid"></div>
 
   <div class="grid-bottom">
@@ -601,9 +687,9 @@ HTML_PAGE = """<!DOCTYPE html>
       <div id="apiWarn" class="banner-warn" style="display:none;"></div>
       <table>
         <thead>
-          <tr><th>ConfigMap / Etcd Key</th><th>Etcd Rev</th><th>Decrypted Payload (K8s API)</th></tr>
+          <tr><th>ConfigMap (Etcd Key)</th><th>Etcd Rev</th><th>Milestone / Event</th><th>Time</th></tr>
         </thead>
-        <tbody id="proofBody"><tr><td colspan="3" class="empty">Waiting for proof ConfigMaps (create in demo-app)...</td></tr></tbody>
+        <tbody id="proofBody"><tr><td colspan="4" class="empty">Waiting for proof ConfigMaps (create in demo-app)...</td></tr></tbody>
       </table>
     </div>
 
@@ -646,25 +732,56 @@ async function refresh() {
     const hfArrow = document.getElementById('hfArrow');
     const hfArrowSub = document.getElementById('hfArrowSub');
     const inSync = hf.status_state === 'RUNNING' && hf.desired_mc && hf.desired_mc === hf.active_mc && hf.generation === hf.observed_generation;
+    const isMig = hf.status_state === 'MIGRATING';
+    const isFail = hf.status_state === 'FAILING OVER';
+    const elStr = hf.migration_elapsed_s != null ? ` · ${hf.migration_elapsed_s}s` : '';
     let stText = inSync ? 'IN SYNC' : (hf.status_state || 'UNKNOWN');
-    if (hf.status_state === 'MIGRATING' && hf.source_mc && hf.target_mc) stText = `MIGRATING ${hf.source_mc} → ${hf.target_mc}`;
-    if (hf.status_state === 'FAILING OVER' && hf.dead_mc && hf.target_mc) stText = `DISASTER FAILOVER ${hf.dead_mc} → ${hf.target_mc}`;
+    if (isMig && hf.source_mc && hf.target_mc) stText = `MIGRATING ${hf.source_mc} → ${hf.target_mc}${elStr}`;
+    if (isFail && hf.dead_mc && hf.target_mc) stText = `DISASTER FAILOVER ${hf.dead_mc} → ${hf.target_mc}${elStr}`;
     hfBadge.textContent = stText;
-    hfBadge.className = 'badge ' + (inSync ? 'b-green' : (hf.status_state === 'MIGRATING' ? 'b-amber' : 'b-red'));
-    hfArrow.textContent = inSync ? '── ✓ ──▶' : (hf.status_state === 'MIGRATING' ? '── ⚡ ──▶' : '── 🔥 ──▶');
-    hfArrow.className = 'hf-arrow-line' + (inSync ? '' : (hf.status_state === 'MIGRATING' ? ' warn' : ' err'));
-    hfArrowSub.textContent = (hf.adapter || 'hypershift') + (inSync ? ' · reconciled' : ' · reconciling');
+    hfBadge.className = 'badge ' + (inSync ? 'b-green' : (isMig ? 'b-amber' : 'b-red'));
+    hfArrow.textContent = inSync ? '── ✓ ──▶' : (isMig ? '── ⚡ ──▶' : '── 🔥 ──▶');
+    hfArrow.className = 'hf-arrow-line' + (inSync ? '' : (isMig ? ' warn' : ' err'));
+    hfArrowSub.textContent = (hf.adapter || 'hypershift') + (inSync ? ' · reconciled' : (hf.migration_elapsed_s != null ? ` · ${hf.migration_elapsed_s}s` : ' · reconciling'));
     document.getElementById('activeMc').textContent = hf.active_mc || '-';
     document.getElementById('desiredMc').textContent = hf.desired_mc || '-';
-    document.getElementById('vip').textContent = hf.frontdoor_vip || '-';
+    document.getElementById('desiredVip').textContent = hf.frontdoor_vip || '-';
+    document.getElementById('observedVip').textContent = hf.observed_vip || '-';
+    document.getElementById('etcdMode').textContent = hf.etcd_mgmt_type || '-';
+    const fl = hf.etcd_fleet || [];
+    if (fl.length > 1) {
+      const prefix = fl[0].split('.').slice(0, 3).join('.') + '.';
+      const port = fl[0].includes(':') ? ':' + fl[0].split(':')[1] : '';
+      const sameNet = fl.every(e => e.startsWith(prefix) && (!port || e.endsWith(port)));
+      document.getElementById('etcdFleet').textContent = sameNet
+        ? prefix + fl.map(e => e.slice(prefix.length).split(':')[0]).join(',.') + port
+        : fl.join(', ');
+    } else {
+      document.getElementById('etcdFleet').textContent = fl[0] || '-';
+    }
+    document.getElementById('observedEtcd').textContent = hf.observed_etcd_endpoint || '-';
     document.getElementById('gen').textContent = hf.generation != null ? hf.generation : '-';
     document.getElementById('obsGen').textContent = hf.observed_generation != null ? hf.observed_generation : '-';
-    const cw = document.getElementById('cutoverWrap');
-    if (hf.last_vip_cutover_s != null) {
-      cw.style.display = 'inline';
-      document.getElementById('cutover').textContent = `${hf.last_vip_cutover_s}s VIP (${hf.last_migration_s}s total)`;
+    if (hf.cached_pki_secrets != null) {
+      document.getElementById('snapSummary').textContent = `${hf.cached_pki_secrets} PKI · ${hf.cached_capi_objects} CAPI · ${hf.cached_manifests || 2} CRs`;
     } else {
-      cw.style.display = 'none';
+      document.getElementById('snapSummary').textContent = 'Syncing...';
+    }
+    const me = document.getElementById('migElapsed');
+    if ((isMig || isFail) && hf.migration_elapsed_s != null) {
+      me.style.display = 'inline';
+      me.style.color = isFail ? '#f87171' : '#fbbf24';
+      me.textContent = `${isFail ? 'Failover' : 'Migration'} elapsed: ${hf.migration_elapsed_s}s`;
+    } else {
+      me.style.display = 'none';
+    }
+    const lm = hf.last_migration;
+    const lmEl = document.getElementById('lastMigText');
+    if (lm && lm.from_mc && lm.to_mc) {
+      const lbl = lm.mode === 'unplanned_failover' ? 'Last Disaster Failover' : 'Last Live Migration';
+      lmEl.innerHTML = `${lbl}: <strong style="color:var(--text);">${esc(lm.from_mc)} → ${esc(lm.to_mc)}</strong> · <strong style="color:#4ade80;">${esc(lm.total_s)}s</strong> (VIP ${esc(lm.vip_s)}s)`;
+    } else {
+      lmEl.innerHTML = 'Last Live Migration: <strong style="color:var(--text);">—</strong>';
     }
 
     // Etcd panel
@@ -692,27 +809,47 @@ async function refresh() {
       warn.textContent = `Control-plane failover in progress — kube-apiserver unreachable for ${k8.outage_s}s. Data plane stays LIVE and raw etcd keys below continue streaming directly from surviving quorum!`;
     }
 
-    // 4-MC cards
+    // Etcd member table inside the Etcd tile
+    const etcdBody = document.getElementById('etcdBody');
+    etcdBody.innerHTML = (et.members || []).map(m => {
+      const isUp = m.state === 'UP';
+      const stCls = isUp ? 'color:#4ade80;font-weight:700;' : 'color:#f87171;font-weight:700;';
+      const roleCls = m.is_leader ? 'color:#4ade80;font-weight:800;' : 'color:var(--muted);';
+      return `<tr>
+        <td style="font-weight:700;">${esc(m.name)}</td>
+        <td style="color:var(--muted);">${esc(m.endpoint)}</td>
+        <td style="${stCls}">${esc(m.state)}</td>
+        <td style="${roleCls}">${esc(m.role)}</td>
+        <td style="color:var(--muted);">${m.db_mb != null ? m.db_mb + ' MB' : '—'}</td>
+      </tr>`;
+    }).join('');
+
+    // 4 SNO Management Cluster cards (cluster identity, IP, online/offline, workloads)
     const grid = document.getElementById('mcGrid');
     grid.innerHTML = (et.members || []).map(m => {
       const isHcp = hf.active_mc === m.name;
       const isTarget = (hf.status_state === 'MIGRATING' || hf.status_state === 'FAILING OVER') && hf.target_mc === m.name;
-      const isUp = m.state === 'UP';
-      const cls = ['mc-card', isHcp ? 'is-hcp' : '', m.is_leader ? 'is-leader' : '', !isUp ? 'is-down' : ''].join(' ');
-      let badges = '';
-      badges += isUp ? '<span class="badge b-green">ETCD UP</span>' : '<span class="badge b-red">ETCD DOWN</span>';
-      if (m.is_leader) badges += '<span class="badge b-green">LEADER</span>';
-      else if (isUp) badges += `<span class="badge b-muted">${esc(m.role)}</span>`;
-      if (isHcp && hf.status_state === 'RUNNING') badges += '<span class="badge b-blue">HCP ACTIVE</span>';
-      else if (isTarget) badges += '<span class="badge b-amber">HCP TARGET</span>';
+      const online = m.mc_online !== false;
+      const etcdUp = m.state === 'UP';
+      const cls = ['mc-card', isHcp ? 'is-hcp' : '', !online ? 'is-down' : ''].join(' ');
+      let workloads = '';
+      if (online) {
+        workloads += '<span class="badge b-green">HyperShift</span>';
+        workloads += etcdUp
+          ? '<span class="badge b-green">etcd</span>'
+          : '<span class="badge b-muted">etcd (spare)</span>';
+        if (isHcp && hf.status_state === 'RUNNING') workloads += '<span class="badge b-blue">HCP: hcp-live-mig</span>';
+        else if (isTarget) workloads += '<span class="badge b-amber">HCP TARGET</span>';
+      } else {
+        workloads += '<span class="badge b-red">VM STOPPED / UNREACHABLE</span>';
+      }
       return `<div class="${cls}">
-        <div class="mc-name">${esc(m.name)}</div>
-        <div class="mc-ip">${esc(m.endpoint)}</div>
-        <div class="mc-badges">${badges}</div>
-        <div class="mc-stats">
-          <span>DB: ${m.db_mb != null ? m.db_mb + ' MB' : '—'}</span>
-          <span>RTT: ${m.latency_ms != null ? m.latency_ms + ' ms' : '—'}</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:2px;">
+          <div class="mc-name">${esc(m.name)}</div>
+          <span class="badge ${online ? 'b-green' : 'b-red'}">${online ? 'ONLINE' : 'OFFLINE'}</span>
         </div>
+        <div class="mc-ip">1-node OpenShift (SNO) · ${esc(m.ip || m.endpoint.split(':')[0])}</div>
+        <div class="mc-badges" style="margin-bottom:0;">${workloads}</div>
       </div>`;
     }).join('');
 
@@ -732,13 +869,24 @@ async function refresh() {
     document.getElementById('proofCount').textContent = `${rows.length} PROOF${rows.length === 1 ? '' : 'S'}`;
     const pb = document.getElementById('proofBody');
     if (!rows.length) {
-      pb.innerHTML = '<tr><td colspan="3" class="empty">No proof ConfigMaps yet — run Demo 1 (pre-kill-proof) to see live etcd writes appear here!</td></tr>';
+      pb.innerHTML = '<tr><td colspan="4" class="empty">No proof ConfigMaps yet — run Demo 1 (step1-before-etcd-kill) to see live etcd writes appear here!</td></tr>';
     } else {
+      rows.sort((a, b) => Number(a.rev || 0) - Number(b.rev || 0));
       pb.innerHTML = rows.map(r => {
-        const kvs = r.data
-          ? Object.entries(r.data).map(([k, v]) => `<span class="kv-pill">${esc(k)}=${esc(v)}</span>`).join('')
-          : '<span style="color:var(--muted)">(encrypted in etcd — awaiting K8s API)</span>';
-        return `<tr><td style="color:#7dd3fc;font-weight:700;">${esc(r.name)}</td><td>${esc(r.rev)}</td><td>${kvs}</td></tr>`;
+        let desc = '<span style="color:var(--muted)">(encrypted in etcd — awaiting K8s API)</span>';
+        let ts = '—';
+        if (r.data) {
+          if (r.data.time) ts = esc(r.data.time);
+          else if (r.data.ts) ts = esc(String(r.data.ts).replace(/.*T/, '').replace(/[+-]\d\d:\d\d$|Z$/, ''));
+          if (r.data.stage || r.data.event) {
+            const stg = r.data.stage ? `<span class="badge b-blue" style="font-size:0.7rem;padding:2px 7px;margin-right:6px;">${esc(r.data.stage)}</span>` : '';
+            const evt = r.data.event ? `<span style="font-family:-apple-system,sans-serif;color:var(--text);">${esc(r.data.event)}</span>` : '';
+            desc = stg + evt;
+          } else {
+            desc = Object.entries(r.data).filter(([k]) => k !== 'ts' && k !== 'time').map(([k, v]) => `<span class="kv-pill">${esc(k)}=${esc(v)}</span>`).join('');
+          }
+        }
+        return `<tr><td style="color:#7dd3fc;font-weight:700;">${esc(r.name)}</td><td style="color:var(--muted);">${esc(r.rev)}</td><td>${desc}</td><td style="color:var(--muted);white-space:nowrap;">${ts}</td></tr>`;
       }).join('');
     }
 
@@ -757,7 +905,7 @@ async function refresh() {
   }
 }
 refresh();
-setInterval(refresh, 1500);
+setInterval(refresh, 1000);
 </script>
 </body>
 </html>
