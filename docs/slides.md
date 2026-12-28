@@ -34,7 +34,7 @@ paginate: true
 | :--- | :--- |
 | **Combined HCP fleet growth** | **+41%** growth in six months (Apr–Oct 2026) |
 | **Self-managed external HCPs** | **+55%** growth in customer & partner self-managed deployments (Apr–Oct 2026) |
-| **Cold DR state loss today** | **`RPO > 0`** — snapshot-based backup/restore loses cluster state written since the last backup and requires manual rebuild steps |
+| **Backup/restore state loss today** | **`RPO > 0`** — snapshot-based backup/restore loses cluster state written since the last backup and relies on operator-triggered recovery |
 
 ---
 
@@ -46,8 +46,8 @@ paginate: true
 | :--- | :--- |
 | Hosted workloads are decoupled from the management cluster | Losing the MC takes down hosted cluster APIs |
 | Data-plane workloads keep serving traffic on full MC loss | Deploys, scaling, and upgrades pause |
-| Worker nodes stay up, isolated from MC failures | Cold DR loses writes since last snapshot (`RPO > 0`) |
-| Backup/restore recovers HCPs onto any MC | Cold MC recovery still requires manual rebuild steps |
+| Worker nodes stay up, isolated from MC failures | Backup/restore loses writes since last snapshot (`RPO > 0`) |
+| Backup/restore recovers HCPs onto any MC | Recovery is operator-triggered with higher RTO |
 
 ---
 
