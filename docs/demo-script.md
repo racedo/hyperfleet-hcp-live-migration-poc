@@ -17,8 +17,24 @@
 
 > **Lab Note — Standalone HyperShift on SNO (Not Supported in Production):**
 > Production HCP requires **multicluster engine (MCE)** and a **≥3-node Management Cluster** (SNO is unsupported, and the downstream `hcp` CLI intentionally omits `install`). In this lab:
-> - **1. Operator install (per SNO, platform-agnostic):** Installed standalone using upstream `hypershift install` (`make hypershift` from `openshift/hypershift`) with `--hypershift-image=<mce-operator-image>`, `--platform-monitoring=None`, `--private-platform=None` *(only for AWS/Azure/GCP private endpoints — not the cluster platform)*, `--enable-validating-webhook=true`, `--enable-dedicated-request-serving-isolation=true`, and scaled `deploy/operator` in `hypershift` from `replicas: 2` → **`replicas: 1`** for SNO.
-> - **2. HostedCluster creation (selects KubeVirt):** Created with `hcp create cluster kubevirt` plus `--infra-kubeconfig-file <hub.kubeconfig> --infra-namespace hcp-live-mig-infra` (sets `spec.platform.type: KubeVirt` with external KubeVirt credentials so worker VMs run on the hub outside the SNO MCs).
+> - **1. Operator install (per SNO, platform-agnostic):** Upstream `hypershift install` (`make hypershift` from `openshift/hypershift`), then scaled to `replicas: 1` for SNO (`--private-platform=None` is only for AWS/Azure/GCP private endpoints, not the cluster platform):
+>   ```bash
+>   hypershift install \
+>     --hypershift-image=<mce-operator-image> \
+>     --platform-monitoring=None \
+>     --private-platform=None \
+>     --enable-validating-webhook=true \
+>     --enable-dedicated-request-serving-isolation=true
+>   oc -n hypershift scale deploy/operator --replicas=1
+>   ```
+> - **2. HostedCluster creation (selects KubeVirt):** External KubeVirt sets `spec.platform.type: KubeVirt` so worker VMs run on the hub outside the SNO MCs:
+>   ```bash
+>   hcp create cluster kubevirt \
+>     --name hcp-live-mig \
+>     --infra-kubeconfig-file <hub.kubeconfig> \
+>     --infra-namespace hcp-live-mig-infra \
+>     ...
+>   ```
 
 ---
 
