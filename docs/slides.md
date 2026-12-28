@@ -34,7 +34,7 @@ paginate: true
 | :--- | :--- |
 | **Combined HCP fleet growth** | **+41%** growth in six months (Apr–Oct 2026) |
 | **Self-managed external HCPs** | **+55%** growth in customer & partner self-managed deployments (Apr–Oct 2026) |
-| **Competing self-managed HCP engines surviving full MC loss without restore** | **0** — no competing self-managed HCP engine survives full MC loss without a restore |
+| **Cold DR state loss today** | **`RPO > 0`** — snapshot-based backup/restore loses cluster state written since the last backup and requires manual rebuild steps |
 
 ---
 
