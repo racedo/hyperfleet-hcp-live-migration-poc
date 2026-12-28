@@ -125,15 +125,25 @@ All three use cases run live on one unified Hosted Cluster (`hcp-live-mig`) with
 
 ---
 
-## Use Case 2 & Use Case 3: Planned Migration & Disaster Failover
+## Use Case 2: Planned HCP Live Migration (`mc3 → mc4`)
 
-| Use Case 2 · Planned Live Migration (`mc3 → mc4`) | Use Case 3 · Disaster Failover (`mc4 DEAD → mc3`) |
-| :--- | :--- |
-| 1. `PATCH hostedOnMC=mc4` | 1. Power off `mc4` (active HCP + etcd `m3`) |
-| 2. Pause `mc3` & sync PKI / HC / NP / CAPI | 2. `mc1` + `mc3` hold 2/3 etcd quorum (`0` restarts) |
-| 3. Start HCP on `mc4` against live etcd | 3. `PATCH hostedOnMC=mc3`; adapter detects `mc4` dead |
-| 4. Flip L4 front-door VIP (**`4.7s`**) | 4. Restores PKI/CAPI on `mc3` & flips VIP (**`54.4s`** total, `4.2s` VIP) |
-| 5. Scale `mc3` HCP to `0` & unpause CAPI on `mc4` | 5. Exact same kubeconfig, all proof ConfigMaps intact (**`RPO = 0`**) |
+| Step | Action | Result |
+| :--- | :--- | :--- |
+| **1. Change intent in HyperFleet** | `PATCH spec.hostedOnMC=mc4`; Sentinel fires CloudEvent | Adapter pauses `mc3` HC, NodePool & CAPI; syncs PKI + CAPI snapshot to PostgreSQL |
+| **2. Boot HCP on `mc4`** | Restores PKI & manifests onto `mc4` | Starts `HostedControlPlane` against live 3-MC etcd with identical cluster identity |
+| **3. Cut over VIP (`~5s`)** | Flips HAProxy L4 front-door VIP → `mc4` (**`4.7s`**) | Scales `mc3` CP to `0/0`; restores & unpauses CAPI on `mc4` (`2/2` adopted) |
+| **4. Zero-impact result** | Verify workload & client access | Exact same kubeconfig works; `hcp-demo-web` `2/2 Running` (`0` restarts, `0` duplicate VMs); `mc3` ready for maintenance |
+
+---
+
+## Use Case 3: Worst-Case Disaster Failover (`mc4 DEAD → mc3`)
+
+| Step | Action | Result |
+| :--- | :--- | :--- |
+| **1. Kill active `mc4`** | Power off `mc4` (active HCP + etcd `m3`) | Hosted API stops; KubeVirt workers keep serving (`0` restarts); `mc1` + `mc3` hold `2/3` etcd quorum |
+| **2. Trigger failover** | `PATCH spec.hostedOnMC=mc3` | Adapter detects `mc4` is dead (unreachable); zero API calls needed to the dead MC |
+| **3. Rebuild on `mc3` (`~54s`)** | Restores PKI, HC/NP & CAPI from PostgreSQL | Wakes `HostedControlPlane` against live etcd; flips VIP → `mc3` (**`4.2s`**) & unpauses CAPI |
+| **4. Verified `RPO = 0`** | Verify state & worker adoption | Full recovery in **`54.4s`**; same kubeconfig works; all proof ConfigMaps intact (`RPO = 0`); `2/2` workers re-adopted, `0` restarts |
 
 ---
 
