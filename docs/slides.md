@@ -97,7 +97,20 @@ All three use cases run live on one unified Hosted Cluster (`hcp-live-mig`) with
 
 ---
 
-## Live Architecture (Slide 12 Diagram)
+## Demo Infrastructure
+
+### One OpenShift Virtualization cluster hosts the entire lab
+
+Everything runs on a single OpenShift Virtualization cluster as VMs and pods — keeping the multi-MC fleet simple:
+
+1. **4 MC VMs + etcd pods:** 4 VMs run Single-Node OpenShift Management Clusters (`mc1`–`mc4`) with HyperShift. For lab convenience, the 3-member (+1 spare) `Unmanaged` etcd cluster runs as pods inside these MCs (could run anywhere).
+2. **HyperFleet & Postgres pods:** HyperFleet API, Sentinel, RabbitMQ, adapter, and PostgreSQL DBs run as pods on the OCP Virt cluster outside all MCs (could also run on VMs or in the cloud).
+3. **MetalLB VIP front-door:** HAProxy + MetalLB LoadBalancer VIP runs on OCP Virt outside the MCs, exposing fixed API, OAuth, Konnectivity, and Ignition endpoints routed to whichever MC hosts the active HCP.
+4. **2 worker VMs + portable HCP:** 2 VMs on OCP Virt form the hosted cluster's KubeVirt data plane. The HCP control plane runs in **one MC at a time** and moves between MCs with zero impact on the worker VMs.
+
+---
+
+## Live Architecture (Architecture Diagram)
 
 ![Multi-Cluster HCP + HyperFleet Architecture](images/architecture-diagram.svg)
 
