@@ -16,15 +16,9 @@
   - **`mc1`** (`10.0.0.11`) — Clean spare MC (etcd repair target in Use Case 1)
 
 > **Lab Note — Standalone HyperShift on SNO (Not Supported in Production):**
-> In Red Hat's supported OpenShift Hosted Control Planes product, the HyperShift Operator is delivered and supported **only via multicluster engine (MCE)**, and **single-node OpenShift (SNO) is not supported as a Management Cluster** (production requires at least 3 worker nodes or a 3-node compact cluster). Accordingly, the downstream `hcp` product CLI intentionally omits the `install` subcommand.
->
-> For this lab/PoC environment, the HyperShift Operator was installed standalone (without MCE) onto the SNOs using the **upstream `hypershift install` CLI** (`make hypershift` from `openshift/hypershift`), rendering and applying the manifests with:
-> - `--hypershift-image=<hypershift-operator-image>` (Red Hat's MCE `hypershift-rhel9-operator` image)
-> - `--platform-monitoring=None` (`--enable-ocp-cluster-monitoring=false`)
-> - `--private-platform=None`
-> - `--enable-validating-webhook=true`
-> - `--enable-dedicated-request-serving-isolation=true`
-> - Scaled `deploy/operator` in namespace `hypershift` from the default `replicas: 2` down to **`replicas: 1`** for SNO resource constraints.
+> Production HCP requires **multicluster engine (MCE)** and a **≥3-node Management Cluster** (SNO is unsupported, and the downstream `hcp` CLI intentionally omits `install`). In this lab:
+> - **1. Operator install (per SNO, platform-agnostic):** Installed standalone using upstream `hypershift install` (`make hypershift` from `openshift/hypershift`) with `--hypershift-image=<mce-operator-image>`, `--platform-monitoring=None`, `--private-platform=None` *(only for AWS/Azure/GCP private endpoints — not the cluster platform)*, `--enable-validating-webhook=true`, `--enable-dedicated-request-serving-isolation=true`, and scaled `deploy/operator` in `hypershift` from `replicas: 2` → **`replicas: 1`** for SNO.
+> - **2. HostedCluster creation (selects KubeVirt):** Created with `hcp create cluster kubevirt` plus `--infra-kubeconfig-file <hub.kubeconfig> --infra-namespace hcp-live-mig-infra` (sets `spec.platform.type: KubeVirt` with external KubeVirt credentials so worker VMs run on the hub outside the SNO MCs).
 
 ---
 
