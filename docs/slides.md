@@ -91,7 +91,7 @@ All four pillars are required to turn a cold restore into an automated live fail
 
 All three use cases run live on one unified Hosted Cluster (`hcp-live-mig`) with external KubeVirt workers and 3-MC `Unmanaged` etcd:
 
-1. **Use Case 1 — Kill an etcd-only MC:** Power off the MC holding the etcd leader (no HCP on it). Prove cluster state `RPO = 0`, live API writes & scaling continue, and live repair onto a spare MC.
+1. **Use Case 1 — Kill an etcd member:** Power off the node holding the etcd leader (no HCP on it). To prove cluster state `RPO = 0`, we write to etcd, scale a live app, and recover etcd on a spare node.
 2. **Use Case 2 — Live-migrate an HCP (planned maintenance):** Move a running Hosted Control Plane to another MC via one HyperFleet API change. Prove `~5s` traffic cutover, same kubeconfig, and `0` app restarts.
 3. **Use Case 3 — Kill the active HCP MC (worst-case disaster):** Power off the MC hosting **both** the active HCP and an etcd member. Prove automated failover from HyperFleet state (`~54s`) with `RPO = 0` and `0` app restarts.
 
