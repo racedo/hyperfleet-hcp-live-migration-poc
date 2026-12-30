@@ -1,9 +1,3 @@
----
-marp: true
-theme: default
-paginate: true
----
-
 # Multi-Cluster Hosted Control Planes
 
 ### Eliminating the Management Cluster as a Single Point of Failure with HyperFleet
@@ -87,13 +81,15 @@ All four pillars are required to turn a cold restore into an automated live fail
 
 ---
 
-## Three Live Use Cases
+## Live Demo: External Etcd & Live HCP Migration Across Management Clusters
 
-All three use cases run live on one unified Hosted Cluster (`hcp-live-mig`) with external KubeVirt workers and 3-MC `Unmanaged` etcd:
+### Eliminating the single Management Cluster as a single point of failure
 
-1. **Use Case 1 — Kill an etcd member:** Power off the node holding the etcd leader (no HCP on it). To prove cluster state `RPO = 0`, we write to etcd, scale a live app, and recover etcd on a spare node.
-2. **Use Case 2 — Live-migrate an HCP (planned maintenance):** Move a running Hosted Control Plane to another MC via one HyperFleet API change. Prove `~5s` traffic cutover, same kubeconfig, and `0` app restarts.
-3. **Use Case 3 — Kill the active HCP MC (worst-case disaster):** Power off the MC hosting **both** the active HCP and an etcd member. Prove automated failover from HyperFleet state (`~54s`) with `RPO = 0` and `0` app restarts.
+All three scenarios run live on one unified Hosted Cluster (`hcp-live-mig`) with external KubeVirt workers and 3-MC `Unmanaged` etcd:
+
+1. **Scenario 1 — Kill an etcd member:** Power off the node holding the etcd leader (no HCP on it). To prove cluster state `RPO = 0`, we write to etcd, scale a live app, and recover etcd on a spare node.
+2. **Scenario 2 — Live-migrate an HCP (planned maintenance):** Move a running Hosted Control Plane to another MC via one HyperFleet API change. Prove `~3–5s` traffic cutover, same kubeconfig, and `0` app restarts.
+3. **Scenario 3 — Kill the active HCP MC (worst-case disaster):** Power off the MC hosting **both** the active HCP and an etcd member. Trigger failover via one HyperFleet API call (`~54s` recovery) with `RPO = 0` and `0` app restarts.
 
 ---
 
@@ -116,7 +112,7 @@ Everything runs on a single OpenShift Virtualization cluster as VMs and pods —
 
 ---
 
-## Use Case 1: etcd Quorum Survival & Live Repair
+## Scenario 1: etcd Quorum Survival & Live Repair
 
 | Step | Action | Result |
 | :--- | :--- | :--- |
@@ -138,25 +134,25 @@ Everything runs on a single OpenShift Virtualization cluster as VMs and pods —
 
 ---
 
-## Use Case 2: Planned HCP Live Migration (`mc3 → mc4`)
+## Scenario 2: Planned HCP Live Migration (`mc3 → mc4`)
 
 | Step | Action | Result |
 | :--- | :--- | :--- |
 | **1. Change intent in HyperFleet** | `PATCH spec.hostedOnMC=mc4`; Sentinel fires CloudEvent | Adapter pauses `mc3` HC, NodePool & CAPI; syncs PKI + CAPI snapshot to PostgreSQL |
 | **2. Boot HCP on `mc4`** | Restores PKI & manifests onto `mc4` | Starts `HostedControlPlane` against live 3-MC etcd with identical cluster identity |
-| **3. Cut over VIP (`~5s`)** | Flips HAProxy L4 front-door VIP → `mc4` (**`4.7s`**) | Scales `mc3` CP to `0/0`; restores & unpauses CAPI on `mc4` (`2/2` adopted) |
+| **3. Cut over VIP (`~3–5s`)** | Flips HAProxy L4 front-door VIP → `mc4` (**`~3s`**) | Scales `mc3` CP to `0/0`; restores & unpauses CAPI on `mc4` (`2/2` adopted) |
 | **4. Zero-impact result** | Verify workload & client access | Exact same kubeconfig works; `hcp-demo-web` `2/2 Running` (`0` restarts, `0` duplicate VMs); `mc3` ready for maintenance |
 
 ---
 
-## Use Case 3: Worst-Case Disaster Failover (`mc4 DEAD → mc3`)
+## Scenario 3: Kill Active HCP MC & Disaster Failover (`mc4 DEAD → mc3`)
 
 | Step | Action | Result |
 | :--- | :--- | :--- |
 | **1. Kill active `mc4`** | Power off `mc4` (active HCP + etcd `m3`) | Hosted API stops; KubeVirt workers keep serving (`0` restarts); `mc1` + `mc3` hold `2/3` etcd quorum |
 | **2. Trigger failover** | `PATCH spec.hostedOnMC=mc3` | Adapter detects `mc4` is dead (unreachable); zero API calls needed to the dead MC |
-| **3. Rebuild on `mc3` (`~54s`)** | Restores PKI, HC/NP & CAPI from PostgreSQL | Wakes `HostedControlPlane` against live etcd; flips VIP → `mc3` (**`4.2s`**) & unpauses CAPI |
-| **4. Verified `RPO = 0`** | Verify state & worker adoption | Full recovery in **`54.4s`**; same kubeconfig works; all proof ConfigMaps intact (`RPO = 0`); `2/2` workers re-adopted, `0` restarts |
+| **3. Rebuild on `mc3` (`~52–54s`)** | Restores PKI, HC/NP & CAPI from PostgreSQL | Wakes `HostedControlPlane` against live etcd; flips VIP → `mc3` (**`~3–4s`**) & unpauses CAPI |
+| **4. Verified `RPO = 0`** | Verify state & worker adoption | Full recovery in **`~52–54s`**; same kubeconfig works; all proof ConfigMaps intact (`RPO = 0`); `2/2` workers re-adopted, `0` restarts |
 
 ---
 
@@ -164,9 +160,9 @@ Everything runs on a single OpenShift Virtualization cluster as VMs and pods —
 
 | Metric | Measured Live Result |
 | :--- | :--- |
-| **Cluster state RPO & app restarts** | **`0`** — zero lost etcd writes and `0` data-plane restarts across all use cases |
-| **Planned migration VIP cutover** | **`4.7s` (`~5s`)** — same kubeconfig, source MC scaled to `0/0`, ready for maintenance |
-| **Unplanned dead-MC failover** | **`54.4s`** total recovery from external state (`4.2s` VIP cutover), zero calls to dead MC |
+| **Cluster state RPO & app restarts** | **`0`** — zero lost etcd writes and `0` data-plane restarts across all 3 scenarios |
+| **Planned migration VIP cutover** | **`~3–5s`** — same kubeconfig, source MC scaled to `0/0`, ready for maintenance (verified across all 4 MCs: `mc3 → mc1 → mc2 → mc4 → mc3`) |
+| **Unplanned dead-MC disaster failover** | **`~51–54s`** total recovery from PostgreSQL external state (`~3–4s` VIP cutover), zero calls to dead MC |
 | **CAPI worker adoption** | **`2/2` Ready** (`NodePool`, `MachineDeployment`, `MachineSet`, `Machine`, `KubevirtMachine`) with **`0` duplicate VMs** |
 
 ---
