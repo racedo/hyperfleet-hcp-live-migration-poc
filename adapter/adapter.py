@@ -330,7 +330,7 @@ def record_last_migration(name, from_mc, to_mc, mode, total_s, vip_s):
 def cache_state_to_hyperfleet(src_mc, name):
     """Persist PKI secrets + HostedCluster + NodePool + full 7-kind CAPI snapshot in PostgreSQL adapter_state DB (ADR-0026)."""
     ns = f"{HC_NAMESPACE}-{name}"
-    raw = oc(src_mc, ["-n", ns, "get", "secrets", "-o", "json"])
+    raw = oc(src_mc, ["-n", ns, "get", "secrets", "-o", "json"], timeout=8)
     items = json.loads(raw).get("items", [])
     bundle = []
     for sec in items:
@@ -344,16 +344,18 @@ def cache_state_to_hyperfleet(src_mc, name):
         sec.pop("status", None)
         bundle.append(sec)
 
-    hc_json = clean_meta(json.loads(oc(src_mc, ["-n", HC_NAMESPACE, "get", "hc", name, "-o", "json"])))
+    hc_json = clean_meta(json.loads(oc(src_mc, ["-n", HC_NAMESPACE, "get", "hc", name, "-o", "json"], timeout=6)))
     hc_json.pop("status", None)
-    np_json = clean_meta(json.loads(oc(src_mc, ["-n", HC_NAMESPACE, "get", "np", f"{name}-workers", "-o", "json"])))
+    np_json = clean_meta(json.loads(oc(src_mc, ["-n", HC_NAMESPACE, "get", "np", f"{name}-workers", "-o", "json"], timeout=6)))
     np_json.pop("status", None)
 
     capi_snap = {}
     for res in CAPI_RESOURCES:
-        out = oc(src_mc, ["-n", ns, "get", res, "-o", "json"], check=False)
+        out = oc(src_mc, ["-n", ns, "get", res, "-o", "json"], check=False, timeout=6)
         if out.strip():
             capi_snap[res] = json.loads(out).get("items", [])
+        elif not mc_is_alive(src_mc):
+            raise RuntimeError(f"Source MC {src_mc} went offline during state cache sync; aborting fast")
 
     # Preserve existing non-empty CAPI snapshot in PostgreSQL if source MC currently has 0 Machines
     if not capi_snap.get("machine.cluster.x-k8s.io"):
@@ -542,7 +544,7 @@ def wake_target_cp(target_mc, name, hc_json, np_json, vip, fleet_eps=None):
         ).strip()
         if (ready and int(ready) >= 1) or pod_ready == "True":
             log(f"Target kube-apiserver on {target_mc} is Ready (deploy={ready or '0'}, podReady={pod_ready})!")
-            return
+            return etcd_ep
         time.sleep(3)
     raise RuntimeError(f"Timed out waiting for kube-apiserver Ready on {target_mc}")
 
@@ -659,20 +661,16 @@ def migrate_live(cluster):
         log(f"Step 1/3 (Failover): Restored PKI + HC/NP/CAPI from external state store -> {target_mc}")
 
     # 3. Boot/wake HostedControlPlane on target MC against local etcd (or healthy fleet fallback)
-    wake_target_cp(target_mc, name, hc_json, np_json, vip, fleet_eps=fleet_eps)
+    selected_etcd_ep = wake_target_cp(target_mc, name, hc_json, np_json, vip, fleet_eps=fleet_eps)
 
     # 4. Cut over HAProxy L4 front-door VIP -> target MC
     t_vip = time.time()
     update_haproxy(target_mc)
     vip_s = round(time.time() - t_vip, 1)
 
-    # 5. If source MC is alive, scale down its CP deployments to 0/0 before unpausing target CAPI
-    deploys = []
+    # 5. If source MC is alive, scale down all CP deployments in the HCP namespace to 0/0 in one call
     if source_alive:
-        deploys = oc(current_mc, ["-n", ns, "get", "deploy", "-o", "jsonpath={.items[*].metadata.name}"], check=False).split()
-        for d in deploys:
-            if d:
-                oc(current_mc, ["-n", ns, "scale", "deploy", d, "--replicas=0"], check=False)
+        oc(current_mc, ["-n", ns, "scale", "deploy", "--all", "--replicas=0"], check=False, timeout=30)
 
     # 6. Restore full CAPI hierarchy (paused, UIDs re-linked + status restored) & unpause CAPI/NodePool on target MC
     capi_ok = False
@@ -681,9 +679,10 @@ def migrate_live(cluster):
         capi_ok = True
 
     elapsed = round(time.time() - t0, 1)
+    LAST_CACHE_TS[name] = time.time()
     if source_alive:
         last_mig = record_last_migration(name, current_mc, target_mc, "planned", elapsed, vip_s)
-        log(f"Step 5/5: Scaled down {len(deploys)} CP deployments on {current_mc} & unpaused CAPI/NodePool on {target_mc}. PLANNED LIVE MIGRATION COMPLETE in {elapsed}s (VIP cutover {vip_s}s)!")
+        log(f"Step 5/5: Scaled down all CP deployments in {ns} on {current_mc} & unpaused CAPI/NodePool on {target_mc}. PLANNED LIVE MIGRATION COMPLETE in {elapsed}s (VIP cutover {vip_s}s)!")
         report_status(
             cid,
             gen,
@@ -695,6 +694,7 @@ def migrate_live(cluster):
                 "active_mc": target_mc,
                 "previous_mc": current_mc,
                 "frontdoor_vip": vip,
+                "etcd_endpoint": selected_etcd_ep.replace("https://", ""),
                 "vip_cutover_seconds": vip_s,
                 "migration_seconds": elapsed,
                 "capi_unpaused": capi_ok,
@@ -716,6 +716,7 @@ def migrate_live(cluster):
                 "active_mc": target_mc,
                 "dead_mc": current_mc,
                 "frontdoor_vip": vip,
+                "etcd_endpoint": selected_etcd_ep.replace("https://", ""),
                 "vip_cutover_seconds": vip_s,
                 "failover_seconds": elapsed,
                 "capi_unpaused": capi_ok,
@@ -728,6 +729,9 @@ def migrate_live(cluster):
 def main():
     log(f"Connecting to RabbitMQ exchange={EXCHANGE}, queue={QUEUE} ...")
     params = pika.URLParameters(BROKER_URL)
+    # Disable AMQP heartbeat timeouts so long-running migrations (90-260s) never drop the broker socket
+    params.heartbeat = 0
+    params.blocked_connection_timeout = 300
     while True:
         try:
             conn = pika.BlockingConnection(params)
