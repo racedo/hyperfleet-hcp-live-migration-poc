@@ -51,7 +51,7 @@ flowchart TD
 
 ## Measured Live Lab Results
 
-Tested on a 4-Management-Cluster OpenShift SNO fleet (`sno1`–`sno4`, OCP `4.22.22`, LVMS, `externalTrafficPolicy: Local`) with an external KubeVirt data plane (`2` RHCOS worker VMs running `demo-app/hcp-demo-web`) behind a MetalLB + HAProxy L4 TCP-passthrough VIP:
+Tested on a 4-Management-Cluster OpenShift SNO fleet (`mc1`–`mc4`, OCP `4.22.22`, LVMS, `externalTrafficPolicy: Local`) with an external KubeVirt data plane (`2` RHCOS worker VMs running `demo-app/hcp-demo-web`) behind a MetalLB + HAProxy L4 TCP-passthrough VIP:
 
 | Scenario | Trigger | Measured Result | Data Plane (`demo-app`) | RPO |
 | :--- | :--- | :--- | :--- | :--- |

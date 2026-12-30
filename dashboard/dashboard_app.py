@@ -189,6 +189,7 @@ def poll_hyperfleet():
         cid = c.get("id")
         spec = c.get("spec") or {}
         hf["reachable"] = True
+        hf["cluster_name"] = c.get("name") or CLUSTER_NAME
         hf["cluster_id"] = cid
         hf["release"] = spec.get("release")
         hf["generation"] = c.get("generation")
@@ -270,6 +271,7 @@ def _probe_etcd_node(mc):
         in_use_mb = round(int(st.get("dbSizeInUse", 0)) / (1024 * 1024), 1)
         rec = {
             "name": name,
+            "member": mc.get("member", ""),
             "ip": mc["ip"],
             "mc_online": mc_online,
             "endpoint": f"{mc['ip']}:{mc['port']}",
@@ -298,6 +300,7 @@ def _probe_etcd_node(mc):
             return prev
         return {
             "name": name,
+            "member": mc.get("member", ""),
             "ip": mc["ip"],
             "mc_online": mc_online,
             "endpoint": f"{mc['ip']}:{mc['port']}",
@@ -620,6 +623,10 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="card-title">HyperFleet · Intent &amp; Observed Store (PostgreSQL)</div>
         <span class="badge b-muted" id="hfBadge">LOADING</span>
       </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:0.82rem;color:var(--muted);font-family:ui-monospace,monospace;">
+        <span>Cluster: <strong style="color:var(--text);font-size:0.94rem;" id="hfClusterName">hcp-live-mig</strong></span>
+        <span>ID: <code id="hfClusterId">-</code></span>
+      </div>
       <div class="hf-flow">
         <div class="hf-stage">
           <div class="hf-stage-hdr">
@@ -643,7 +650,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="hf-kv"><span class="hf-k">Active MC</span><span class="hf-v big blue" id="activeMc">-</span></div>
           <div class="hf-kv"><span class="hf-k">Front-door VIP</span><span class="hf-v" id="observedVip">-</span></div>
           <div class="hf-kv"><span class="hf-k">Etcd Endpoint</span><span class="hf-v" id="observedEtcd">-</span></div>
-          <div class="hf-kv"><span class="hf-k">Recovery DB</span><span class="hf-v" id="snapSummary">-</span></div>
+          <div class="hf-kv"><span class="hf-k">HCP Metadata DB</span><span class="hf-v" id="snapSummary">-</span></div>
         </div>
       </div>
       <div id="migFooter" style="display:flex;justify-content:space-between;align-items:center;margin-top:9px;padding-top:7px;border-top:1px solid rgba(35,48,68,0.65);font-size:0.8rem;color:var(--muted);font-family:ui-monospace,monospace;">
@@ -681,7 +688,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="grid-bottom">
     <div class="card">
       <div class="card-hdr">
-        <div class="card-title">RPO = 0 Proof Store (Live Etcd DB Keys &amp; K8s ConfigMaps)</div>
+        <div class="card-title">Live K8s ConfigMaps in Etcd (Cluster State · RPO = 0)</div>
         <span class="badge b-blue" id="proofCount">0 PROOFS</span>
       </div>
       <div id="apiWarn" class="banner-warn" style="display:none;"></div>
@@ -743,6 +750,8 @@ async function refresh() {
     hfArrow.textContent = inSync ? '── ✓ ──▶' : (isMig ? '── ⚡ ──▶' : '── 🔥 ──▶');
     hfArrow.className = 'hf-arrow-line' + (inSync ? '' : (isMig ? ' warn' : ' err'));
     hfArrowSub.textContent = (hf.adapter || 'hypershift') + (inSync ? ' · reconciled' : (hf.migration_elapsed_s != null ? ` · ${hf.migration_elapsed_s}s` : ' · reconciling'));
+    document.getElementById('hfClusterName').textContent = hf.cluster_name || 'hcp-live-mig';
+    document.getElementById('hfClusterId').textContent = hf.cluster_id || '-';
     document.getElementById('activeMc').textContent = hf.active_mc || '-';
     document.getElementById('desiredMc').textContent = hf.desired_mc || '-';
     document.getElementById('desiredVip').textContent = hf.frontdoor_vip || '-';
@@ -816,7 +825,7 @@ async function refresh() {
       const stCls = isUp ? 'color:#4ade80;font-weight:700;' : 'color:#f87171;font-weight:700;';
       const roleCls = m.is_leader ? 'color:#4ade80;font-weight:800;' : 'color:var(--muted);';
       return `<tr>
-        <td style="font-weight:700;">${esc(m.name)}</td>
+        <td style="font-weight:700;">${esc(m.name)} <span style="color:var(--muted);font-weight:400;">(${esc(m.member)})</span></td>
         <td style="color:var(--muted);">${esc(m.endpoint)}</td>
         <td style="${stCls}">${esc(m.state)}</td>
         <td style="${roleCls}">${esc(m.role)}</td>
@@ -836,8 +845,8 @@ async function refresh() {
       if (online) {
         workloads += '<span class="badge b-green">HyperShift</span>';
         workloads += etcdUp
-          ? '<span class="badge b-green">etcd</span>'
-          : '<span class="badge b-muted">etcd (spare)</span>';
+          ? `<span class="badge b-green">etcd (${esc(m.member)})</span>`
+          : `<span class="badge b-muted">etcd (${esc(m.member)} · spare)</span>`;
         if (isHcp && hf.status_state === 'RUNNING') workloads += '<span class="badge b-blue">HCP: hcp-live-mig</span>';
         else if (isTarget) workloads += '<span class="badge b-amber">HCP TARGET</span>';
       } else {
